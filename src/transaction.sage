@@ -159,12 +159,15 @@ class TransactionManager:
             self.journal.log_update(txn.txn_id, upd.target_blk, upd.image)
         ## 2. Emit COMMIT + sync — the durability point.
         self.journal.commit_txn(txn.txn_id)
-        ## 3. Apply updates in place now that they are safely logged.
-        for upd in txn.updates:
-            self.device.write_block(upd.target_blk, upd.image)
-
+        ## 3. Close the transaction *before* applying. Once the COMMIT record is
+        ##    on disk this transaction is over: everything after is redo.
+        ##    Applying with the transaction still current made each applied write
+        ##    look like a new staged update to the transaction being iterated.
         txn.state = TXN_COMMITTED
         self.current = nil
+        ## 4. Apply updates in place now that they are safely logged.
+        for upd in txn.updates:
+            self.device.write_block(upd.target_blk, upd.image)
         return true
 
     proc abort(self) -> Bool:

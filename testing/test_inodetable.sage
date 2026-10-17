@@ -555,20 +555,58 @@ proc test_vfs_damaged_root():
         k = k + 1
     check("write the damaged image", imgio.write_image(dev, buf), true)
 
+    ## Two outcomes now, and which one you get depends on whether the journal
+    ## still holds the commit that wrote this root.
     let fs2 = vfs.VFS(dev)
-    ## Mount must not crash or raise. Whether inodes can be recovered from the
-    ## area depends on how much this volume's metadata had already migrated, so
-    ## the assertion is on the mount completing and the damage being visible in
-    ## the table's state rather than on a specific inode count.
     let mounted = fs2.mount()
     check("a damaged root still mounts", mounted, true)
-    check("a damaged root is reported as unreadable", fs2.itable.is_readable(), false)
-    check_int("a damaged root is still recorded as a root", fs2.itable.is_empty(), false)
-    check("a lookup against a damaged root returns nothing",
-          fs2.itable.count(), 0)
-    ## The filesystem still answers; it just has no inode metadata to offer.
-    check("readdir on a damaged volume does not crash", len(fs2.readdir("/")) >= 0, true)
+    ## The unmount above committed the tree, so its root block is in the
+    ## journal. Recovery replays that image before the tree is read, which is
+    ## what staging it is for: the corruption below is undone and the inode is
+    ## back. These assertions used to say the opposite -- that a damaged root is
+    ## unreadable -- and they passed only because nothing had ever journalled
+    ## the tree, so there was nothing to recover from.
+    check("the journal repairs the damaged root", fs2.itable.is_readable(), true)
+    check("the repaired root has entries again", fs2.itable.count() > 0, true)
+    let recovered: Int = fs2.open("/d/f.txt", 0)
+    check("the file is readable again", recovered >= 0, true)
+    if recovered >= 0:
+        let data: Bytes = fs2.read(recovered, 4096)
+        fs2.close(recovered)
+        check("its contents survived the torn write",
+              bytes_len(data) > 0 and bytes_get(data, 0) == ord("l"), true)
     check("unmount", fs2.unmount(), true)
+
+    ## And what the old assertions described is still real: damage the root
+    ## *and* the journal that could repair it -- a volume written before the
+    ## journal existed, or one whose region is gone. Then there is nothing to
+    ## recover from, and the mount must say so rather than coming up empty over a
+    ## populated filesystem.
+    let buf2: Bytes = imgio.read_image(dev)
+    let sb3 = superblock.deserialize_superblock(buf2)
+    let root2: Int = sb3.inode_root_blk
+    var jblk: Int = sb3.journal_start_blk
+    let jn: Int = sb3.journal_block_count
+    while jblk < sb3.journal_start_blk + jn:
+        var z: Int = 0
+        while z < bs:
+            bytes_set(buf2, jblk * bs + z, 0)
+            z = z + 1
+        jblk = jblk + 1
+    var k2: Int = 0
+    while k2 < 128:
+        bytes_set(buf2, root2 * bs + k2, 0)
+        k2 = k2 + 1
+    check("write the image with no journal to recover from",
+          imgio.write_image(dev, buf2), true)
+
+    let fs3 = vfs.VFS(dev)
+    check("a volume with no journal still mounts", fs3.mount(), true)
+    check("an unrepairable root is reported as unreadable", fs3.itable.is_readable(), false)
+    check("an unrepairable root is still recorded as a root", fs3.itable.is_empty(), false)
+    check("a lookup against an unrepairable root returns nothing", fs3.itable.count(), 0)
+    check("readdir on an unrepairable volume does not crash", len(fs3.readdir("/")) >= 0, true)
+    check("unmount", fs3.unmount(), true)
 
 proc test_vfs_persist_only_dirty():
     print("")

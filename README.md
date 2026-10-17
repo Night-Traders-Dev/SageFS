@@ -39,7 +39,7 @@ Status markers used below:
 | ⚠️ | implemented, but not currently called by any I/O path |
 | ❌ | stubbed, simulated, or not implemented |
 
-**Tests: 44/44 files, 1448 assertions, all passing** under the bytecode VM
+**Tests: 45/45 files, 1492 assertions, all passing** under the bytecode VM
 (`./sagemake test`). A test file that asserts nothing is reported as a failure
 rather than passing silently. The C backend compiles all 33 modules, but the assertion
 suite is run on the bytecode VM only, so a native regression would not be caught
@@ -65,9 +65,29 @@ the module loop in `Known issues` lists the command.
 - ✅ **CRC32C** — real, table-driven, verified against known-answer vectors
 - ✅ **xxHash32** — real implementation
 - ✅ **Dual superblock mirroring** — primary at block 0, mirror at block 1
-- ⚠️ **Write-ahead journal** — a reserved region, the record format and a correct
-  two-pass recover/replay are implemented, but no production path ever stages an
-  `REC_UPDATE`, so the log is structurally present and semantically empty.
+- ✅ **Write-ahead journal** — the inode tree is now written as a journalled
+  transaction. `stage_update()` had no callers anywhere, so every transaction
+  committed zero updates and the log held a `COMMIT` marker over nothing.
+  `TransactionManager` was already complete (stage, log redo, COMMIT + sync,
+  apply in place); what was missing was a path reaching it.
+
+  Staging it surfaced three defects, each of which alone would have made the
+  journal worse than not having one. `commit()` applied updates with the
+  transaction still current, so each applied write read as a new staged update to
+  the transaction being iterated. An empty transaction still committed, and
+  `sync()` rewrites the region from its start — so a mount that changed *nothing*
+  replaced the previous commit's redo images with a bare `COMMIT`. The mount
+  between a crash and the repair is exactly such a mount, and it discarded the
+  redo set that would have done the repairing. And recovery has to run before the
+  tree is read: replayed afterwards, the blocks were restored while the in-memory
+  table still described the damage, and that mount's unmount wrote the stale table
+  back over the recovery.
+
+  A tree too large for the 32-block region is written without journalling, and
+  says so, rather than raising out of the unmount.
+
+  `testing/test_journal_crash.sage` tears a real block and checks the file comes
+  back, plus the case that has nothing to recover from and must report it.
 - ⚠️ **Checkpoint packs** — structures and (de)serialisation exist; `mkfs` never
   writes them and nothing reads them back
   - ✅ **SHA-256** — implemented in `checksum.sage` and verified against the NIST
@@ -853,7 +873,7 @@ entry points:
 | Command | What it does |
 | --- | --- |
 | `./sagemake build` | compiles the tools into `build/` |
-| `./sagemake test` | runs all 44 test files |
+| `./sagemake test` | runs all 45 test files |
 | `build/mkfs.sagefs <image> [--size MB] [--label NAME] [--block-size N] [--segment-size N] [--force]` | format an image |
 | `build/mkfs.sagefs --check <image>` | verify the magic number |
 | `sage --runtime bytecode -I src src/mount.sage <image> <mountpoint>` | mount via FUSE |

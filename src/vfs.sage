@@ -108,6 +108,10 @@ class VFS:
         self.aio = aio_eng
         self.cache = cache_mgr
         self.journal = journal_eng
+        ## Set while a metadata transaction is open, so write_block() stages.
+        self.journal_stage = false
+        ## Recovery must not run twice within one mount.
+        self.journal_recovered = false
         self.txmgr = txn_mgr
         self.gc = gc_eng
         self.snapshot = snapshot_eng
@@ -525,6 +529,16 @@ class VFS:
         if self.txmgr == nil:
             self.txmgr = txn_module.TransactionManager(self.journal, self)
 
+        ## Replay before anything reads the inode tree. Replayed afterwards, the
+        ## blocks were restored on disk while the in-memory table still described
+        ## the damaged state, and the unmount at the end of that mount wrote the
+        ## stale table back over the recovery.
+        if self.journal.enabled() and not self.journal_recovered:
+            self.journal_recovered = true
+            let replayed: Int = self.journal.replay()
+            if replayed > 0:
+                print("SageFS: journal recovery replayed " + str(replayed) + " block(s).")
+
         if self.gc == nil:
             self.gc = gc_module.GarbageCollector(self.segment, self.allocator)
 
@@ -858,13 +872,51 @@ class VFS:
                 if obj != nil:
                     push(to_write, obj)
 
+        ## The inode tree is written as one journaled transaction: each block's
+        ## redo image reaches the journal before the block is applied.
+        ##
+        ## This is the write the journal exists for. The tree is where metadata
+        ## lives and it was rewritten block by block with nothing staged, so a
+        ## crash part-way left a root pointing at half-updated nodes -- and the
+        ## next mount read that as authoritative, the unreached inodes simply
+        ## gone, with no record that they had ever existed.
         var written = 0
+        ## Only open a transaction when there is something to record.
+        ##
+        ## sync() rewrites the region from its start with whatever this mount
+        ## staged, so committing an empty transaction replaces the previous
+        ## commit's redo images with a bare COMMIT and nothing to replay. A mount
+        ## that changes nothing -- the common case, and the one that happens
+        ## between a crash and the repair -- would then throw away the redo set
+        ## that could have restored the previous commit's tree. Leaving the
+        ## journal alone keeps it.
+        let have_work = len(to_write) > 0 or removed > 0
+        let journalled = have_work and self.txmgr != nil and self.journal != nil and self.journal.enabled()
+        if journalled:
+            self.txmgr.begin()
+            self.journal_stage = true
         for inode_obj in to_write:
             if inode_obj == nil:
                 continue
             self.itable.put(inode_obj.ino, inode_obj.mode, inode_obj.size, "",
                             inode_obj.get_inline_data())
             written = written + 1
+        if journalled:
+            self.journal_stage = false
+            if not self.txmgr.commit():
+                ## The journal could not hold this transaction -- a tree larger
+                ## than the 32-block region. Unmount must not die here: writing
+                ## without journalling is the state this volume has been in all
+                ## along, self-consistent and merely not crash-safe. Say so,
+                ## because that is a real loss of a guarantee.
+                print("SageFS: inode tree too large for the journal region; wrote it " +
+                      "without crash protection.")
+                self.journal.reset()
+                for inode_obj in to_write:
+                    if inode_obj == nil:
+                        continue
+                    self.itable.put(inode_obj.ino, inode_obj.mode, inode_obj.size, "",
+                                    inode_obj.get_inline_data())
         if full_set:
             self.inode_area_migration = false
         self.inode.checkpoint()
@@ -1851,6 +1903,15 @@ class VFS:
         return result
 
     proc write_block(self, blk: Int, data: Bytes):
+        ## Stage for the journal only while a metadata transaction is open.
+        ##
+        ## write_block() is the device every path goes through, including
+        ## ordinary data writes inside the transaction write() opens, and a redo
+        ## image per 4 KiB of file data would fill the 32-block region. What needs
+        ## the guarantee is the metadata: the inode tree, where a torn write loses
+        ## inodes outright.
+        if self.journal_stage and self.txmgr != nil and self.txmgr.current != nil:
+            self.txmgr.stage_update(blk, data)
         self._write_block(blk, data)
 
     proc read_block(self, blk: Int) -> Bytes:
