@@ -132,10 +132,21 @@ the module loop in `Known issues` lists the command.
 ### 📸 Snapshots & Subvolumes
 - ✅ **CoW B+ tree** — real copy-on-write with generation counters, sibling
   borrow and merge (`btree.sage`)
-- ⚠️ **Snapshots** — a snapshot records a root block and a generation, and the
-  CoW machinery it depends on is real, but there is no read path: a snapshot
-  cannot be mounted or read from. The tree is also re-rooted to block 0 on every
-  mount, so snapshot roots do not survive a remount.
+- ❌ **Snapshots** — the data structures exist and are wired into `VFS`, but
+  nothing can be created or read. `SnapshotEngine` is constructed at mount and
+  never persisted, so a snapshot dies with the process that took it. There is no
+  read path: a snapshot cannot be mounted. The tree is re-rooted to block 0 on
+  every mount, so snapshot roots would not survive a remount even if one could be
+  taken.
+
+  `snapshot_cli.sage` is the sharpest illustration of how little works: it builds
+  a **fresh, empty** `SnapshotEngine()` on every invocation and never mounts a
+  volume, so `create` cannot succeed under any input — there is no subvolume to
+  find — and `list` always reports an empty set. Its usage text advertises both.
+
+  Making snapshots real means persisting subvolume and snapshot records, rooting
+  the tree at a snapshot's block rather than block 0, and a read path that
+  resolves through a snapshot. That is a feature, not a wiring fix.
 - ❌ **Writable snapshots, snapshot diff, rotation policy** — not implemented.
   `diff_snapshots()` returns the two root blocks; it does not diff.
 
