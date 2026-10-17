@@ -141,9 +141,28 @@ the module loop in `Known issues` lists the command.
 
 ### 📦 Storage Efficiency
 - ✅ **Extent tree** — one B+ tree keyed by `(inode, type, offset)`
-- ⚠️ **Transparent compression** — `compress.sage` picks an algorithm by
-  temperature and tracks ratios, then writes a 3-byte header followed by the
-  original bytes. No compression is performed.
+- ⚠️ **Transparent compression** — the codec is real now; the wiring is not.
+  `compress.sage` implements RLE (byte + little-endian 16-bit run count, runs
+  under four stored literally), it shrinks repetitive payloads for real, it
+  round-trips byte for byte, and `stats_compressed_bytes` counts bytes that were
+  actually written. lz4/zstd/zlib keep their identifiers but have no codec behind
+  them, so `compress()` now stores their input untouched rather than fabricating a
+  saving from a per-algorithm constant — which is what it used to do, and the stats
+  it reported were worth 3x the truth.
+
+  It is still not in the I/O path, and the reason is specific rather than a matter
+  of effort: a compressed payload is only distinguishable from an arbitrary one by
+  a marker, and the inode-entry record the tree stores
+  (`itable.put(ino, mode, size, name, data)`) has no flags field to carry it. The
+  inode's `INODE_FLAG_COMPRESSED` bit is serialised by `SageFSInode.serialize()`,
+  but that is not the format the tree persists or `scan()` reads back, so the bit
+  does not survive a remount.
+
+  That makes partial wiring worse than none: a file marked compressed, unmounted
+  and remounted comes back as its *encoded* bytes, with no error anywhere. Measured
+  before being reverted — 1500 zero bytes stored in 6, round-tripping correctly
+  within the mount, then reading back wrong after the second one. Turning it on
+  means adding a flags field to the inode-entry format and bumping the version.
   - ✅ **Deduplication** — wired into the block write path. A whole block whose content is
     already stored shares that block instead of being written twice, and the sharing is
     expressed in the extent: both files' extents name the same physical block and the
