@@ -204,8 +204,12 @@ the module loop in `Known issues` lists the command.
   for levels 0/1/5/6/10, but has no `read`, `write`, `add_device`, `scrub` or
   `rebuild`. It is arithmetic with no I/O behind it.
 - ❌ **Online device management, scrub & balance** — not implemented.
-  `balance_cli.sage` prints "Balance completed successfully" without doing
-  anything.
+  `balance_cli.sage` now says so: it reports stripe geometry computed from a
+  device count on the command line and states plainly that no device was opened
+  and no data moved. It used to print "Rebalancing across N devices..." followed
+  by "Balance completed successfully" — a progress line and a success message for
+  work that never ran. `Raid5Array` can read, write and reconstruct stripes, but
+  nothing drives it to relocate any.
 
 ---
 
