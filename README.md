@@ -39,7 +39,7 @@ Status markers used below:
 | ⚠️ | implemented, but not currently called by any I/O path |
 | ❌ | stubbed, simulated, or not implemented |
 
-**Tests: 43/43 files, 1370 assertions, all passing** under the bytecode VM
+**Tests: 44/44 files, 1448 assertions, all passing** under the bytecode VM
 (`./sagemake test`). A test file that asserts nothing is reported as a failure
 rather than passing silently. The C backend compiles all 33 modules, but the assertion
 suite is run on the bytecode VM only, so a native regression would not be caught
@@ -531,10 +531,16 @@ given a number a restored file already owned — two files sharing one inode, ea
 overwriting the other's data, silently. `InodeManager.note_inode()` now keeps
 the allocator ahead of anything in the table, and `create_root()` uses it too.
 
-**4. Only one directory can persist.** `_save_dir()` writes a directory listing
-into the inode-entry slot at `area_start` regardless of which inode is the
-parent, so nested directories share the first slot. Root survives only because
-`_get_dir(ROOT_INO)` short-circuits to the in-memory `DirManager`.
+**4. ~~Only one directory can persist.~~ Already fixed; the note was stale.**
+The write to a fixed slot at `area_start`, shared by every directory, is gone:
+`_save_dir()` puts the listing on the parent inode's own inline payload, and
+`_persist_all()` writes each inode's payload to its own slot. Nested directories
+and files written three levels down do survive unmount/remount, and each
+directory's listing is its own rather than a copy of the root's.
+`testing/test_dir_persistence.sage` pins that, including the negative case --
+each directory must *not* list its parent's entries -- because the failure mode
+loses whole subtrees while every other test writes only to the root. Verified the
+new test fails 12 assertions when `_save_dir()` is made a no-op.
 
 **5. ~~The superblock checksum is never recomputed.~~ Fixed.** `mkfs` and
 `unmount()` both mutate fields (`image_size`, and now `extent_root_blk` /
@@ -546,9 +552,15 @@ corrupt. Both serializers now recompute the checksum they write —
 `compute_checksum()` excludes the field itself, so doing it on every serialise is
 safe, and it means a future caller cannot reintroduce the staleness.
 
-**6. `fsck` cannot be run.** `src/fsck.sage` is a library with no `main()`.
-Its orphan and link-count checks are also vacuous, because
-`read_dir_entries()` is a stub that always returns `[]`.
+**6. ~~`fsck` cannot be run.~~ Already fixed; the note was stale, twice over.**
+`src/fsck.sage` has a `main()` with a CLI, and `read_dir_entries()` decodes the
+on-disk directory format rather than returning `[]` -- so `walk()` recurses and
+the orphan and link-count checks are real. Checked end to end: on a volume with a
+three-level subtree, `fsck` reports `inodes=9` (root plus every descendant, so
+the walk is reaching all of them) and `RESULT: clean`; with one byte flipped in
+the superblock's on-disk checksum it reports `[FATAL] superblock checksum
+mismatch` and exits 1. The check-logic side is covered by
+`testing/test_fsck.sage`, which was added with the fix recorded as issue 10.
 
 **7. ~~`ROOT_INO` disagrees across the codebase.~~ Fixed.** Three different
 numbers: `inode.sage` used 1, `superblock.sage` recorded 3, and the C driver
@@ -672,9 +684,17 @@ than raising. `mkdir("/dir")` therefore built an inode with `mode = nil`:
 tree as inconsistent. `mode` now defaults to `0o755` and nil is guarded. Every
 existing test passed an explicit mode, which is why this was never hit.
 
-**12. SIT region sizing.** `segment.sage` declares `SIT_ENTRY_SIZE = 72` while
-`superblock.sage` sizes the region with `sit_entry_size = 64`, allocating the
-SIT 12.5% too small.
+**12. ~~SIT region sizing.~~ Fixed.** `compute_layout()` budgeted 64 bytes per
+entry against `segment.sage`'s 72-byte entry (segno 4 + valid_blocks 4 + a 64-byte
+validity bitmap), so the region came out 12.5% too small and the tail of the
+table ran past its end into the SSA allocated after it -- and the SIT reader
+bounds its reads against the image rather than the region, so those entries
+deserialised from the neighbouring region's bytes and a segment read as free
+that was not. The layout now takes the size from `segment.SIT_ENTRY_SIZE`, so the
+two cannot drift apart again. Note that this is only observable on a large
+volume: the region is rounded up to whole segments, so below roughly half a
+terabyte the shortfall hides inside the rounding. The regression test is sized
+to 1 TB for that reason.
 
 **13. The NAT, SIT, SSA and checkpoint packs are never persisted.** They are
 in-memory structures that die at unmount, despite `compute_layout()` reserving
@@ -774,7 +794,7 @@ entry points:
 | Command | What it does |
 | --- | --- |
 | `./sagemake build` | compiles the tools into `build/` |
-| `./sagemake test` | runs all 20 test files |
+| `./sagemake test` | runs all 44 test files |
 | `build/mkfs.sagefs <image> [--size MB] [--label NAME] [--block-size N] [--segment-size N] [--force]` | format an image |
 | `build/mkfs.sagefs --check <image>` | verify the magic number |
 | `sage --runtime bytecode -I src src/mount.sage <image> <mountpoint>` | mount via FUSE |
