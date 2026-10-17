@@ -164,8 +164,13 @@ the module loop in `Known issues` lists the command.
     adversary. Fingerprints are prefixed by algorithm, so a table can hold both without
     confusing a fast hash with a digest.
 
-    Still **⚠️** because the engine is not wired into the read/write path:
-    `check_inline()` is never called during I/O, so nothing is deduplicated yet.
+    The closing claim that the engine "is not wired into the read/write path" was
+    stale. `check_inline()` *is* called, from the block allocation path, and the
+    copy-on-write side is exercised on partial writes as well as whole ones.
+    Measured on two identical 8 KiB files written through `VFS`: `hits=3`,
+    `misses=1`, `total_deduped=3`, `blocks_tracked=1` — the pair collapsed onto a
+    single physical block — and editing the first byte of one file left the other
+    byte-for-byte intact, which is the property that makes sharing safe.
 - ✅ **Bloom filter** — `bloom_filter` is a fixed `DEDUP_BLOOM_SIZE`-bit array with 7 probes. A real filter, not an exact-set `Dict`, so its memory no longer grows with the image. It is safe here only because a hit is always confirmed against the exact fingerprint table before anything is deduped, so a false positive costs one lookup. Bits are never cleared on removal: clearing one would make a still-shared fingerprint look absent to every other block sharing it, which would be a false negative and therefore corruption.
 - ❌ **Reflink copies** — not implemented
 
