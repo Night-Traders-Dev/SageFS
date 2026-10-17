@@ -266,7 +266,7 @@ proc verify_image(dev: String) -> Bool:
     let is_bdev = imgio._is_block_device(dev)
     var buf: Bytes = bytes()
     if is_bdev:
-        let header = imgio.read_image_exact(dev, superblock.SUPERBLOCK_HEADER_SIZE)
+        let header = imgio.read_image_exact(dev, superblock.SUPERBLOCK_CSUM_FIELD_END)
         if bytes_len(header) < 428:
             print "verify: FAIL (image too small: " + str(bytes_len(header)) + " bytes)"
             return false
@@ -280,7 +280,7 @@ proc verify_image(dev: String) -> Bool:
         ## magic and the layout, and reading it back means allocating the entire
         ## volume -- which returns nil past 100 MiB, leaving verify reporting
         ## "image too small: 0 bytes" about an image that is exactly right.
-        buf = imgio.read_image_range(dev, 0, superblock.SUPERBLOCK_HEADER_SIZE)
+        buf = imgio.read_image_range(dev, 0, superblock.SUPERBLOCK_CSUM_FIELD_END)
     if bytes_len(buf) < 428:
         print "verify: FAIL (image too small: " + str(bytes_len(buf)) + " bytes)"
         return false

@@ -53,7 +53,7 @@ proc mount(dev: String) -> vfs.VFS:
     ## 0 and the mount reports "image too small" about an image that is exactly
     ## the right size. The header comes first, because the size of the rest of
     ## the metadata depends on it.
-    let raw: Bytes = imgio.read_image_range(dev, 0, superblock.SUPERBLOCK_HEADER_SIZE)
+    let raw: Bytes = imgio.read_image_range(dev, 0, superblock.SUPERBLOCK_CSUM_FIELD_END)
     if bytes_len(raw) < 428:
         print("SageFS: image too small (" + str(bytes_len(raw)) + " bytes)")
         return nil

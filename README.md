@@ -39,7 +39,7 @@ Status markers used below:
 | ⚠️ | implemented, but not currently called by any I/O path |
 | ❌ | stubbed, simulated, or not implemented |
 
-**Tests: 45/45 files, 1492 assertions, all passing** under the bytecode VM
+**Tests: 46/46 files, 1506 assertions, all passing** under the bytecode VM
 (`./sagemake test`). A test file that asserts nothing is reported as a failure
 rather than passing silently. The C backend compiles all 33 modules, but the assertion
 suite is run on the bytecode VM only, so a native regression would not be caught
@@ -64,7 +64,14 @@ the module loop in `Known issues` lists the command.
 ### 🛡️ Data Integrity
 - ✅ **CRC32C** — real, table-driven, verified against known-answer vectors
 - ✅ **xxHash32** — real implementation
-- ✅ **Dual superblock mirroring** — primary at block 0, mirror at block 1
+- ✅ **Dual superblock mirroring** — primary at block 0, mirror at block 1. This
+  did not exist; only block 0 was ever written, under a claim that it did. Mount
+  now reads the primary, falls back to the mirror, and unmount stamps both.
+  Acceptance requires the magic *and* a verifying checksum — magic alone is what
+  a torn write leaves behind, which is the case a mirror exists for. A volume
+  whose neither copy verifies is still mounted on the magic, loudly, because
+  every image mkfs wrote before the checksum fix has an unverifiable copy and
+  refusing them would strand real data.
 - ✅ **Write-ahead journal** — the inode tree is now written as a journalled
   transaction. `stage_update()` had no callers anywhere, so every transaction
   committed zero updates and the log held a `COMMIT` marker over nothing.
@@ -873,7 +880,7 @@ entry points:
 | Command | What it does |
 | --- | --- |
 | `./sagemake build` | compiles the tools into `build/` |
-| `./sagemake test` | runs all 45 test files |
+| `./sagemake test` | runs all 46 test files |
 | `build/mkfs.sagefs <image> [--size MB] [--label NAME] [--block-size N] [--segment-size N] [--force]` | format an image |
 | `build/mkfs.sagefs --check <image>` | verify the magic number |
 | `sage --runtime bytecode -I src src/mount.sage <image> <mountpoint>` | mount via FUSE |

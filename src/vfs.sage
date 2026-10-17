@@ -371,17 +371,89 @@ class VFS:
         info["block_offset"] = result.block_offset
         return info
 
+    ## Read one copy of the superblock, from block 0 or the mirror at block 1.
+    ##
+    ## The block size here is the default, not _init_block_size(): this runs
+    ## before there is a superblock to ask. The mirror sits at block 1 by
+    ## definition -- that is the contract -- so its offset is the default block
+    ## size regardless of what the volume eventually turns out to use.
+    proc _read_superblock_copy(self, blk: Int) -> Bytes:
+        if imgio._is_block_device(self.image_path):
+            return imgio.read_image_exact(self.image_path, superblock.SUPERBLOCK_CSUM_FIELD_END)
+        let off: Int = blk * DEFAULT_BLOCK_SIZE
+        return imgio.read_image_range(self.image_path, off, superblock.SUPERBLOCK_CSUM_FIELD_END)
+
+    ## Read the superblock, falling back to the mirror at block 1.
+    ##
+    ## A superblock is accepted only if its magic is right *and* its checksum
+    ## verifies -- magic alone is not enough, because a torn write very often
+    ## leaves the first four bytes intact and ruins the fields after them, which
+    ## is exactly the case a mirror exists for. An unmount that crashed midway
+    ## through writing block 0 leaves a plausible-looking superblock that points
+    ## at the wrong inode root, and reading that is worse than not mounting.
+    ##
+    ## Order is primary then mirror, so a volume where both are good uses block 0.
+    ## Recovery is reported rather than silent: a mount that quietly came up on
+    ## the mirror is a volume that is one block from being unreadable, and whoever
+    ## owns it needs to know to replace the image.
+    proc _load_superblock(self) -> Bytes:
+        ## Prefer a copy that verifies. Fall back to one that merely has the
+        ## right magic, loudly -- and that fallback is load-bearing, not leniency.
+        ##
+        ## Every volume mkfs wrote before the fractional-segment fix has a
+        ## checksum that cannot verify, because it was computed over
+        ## 127.875 while the block holds 127. Requiring a verifying superblock
+        ## would refuse to mount every existing image. So a magic-only copy is
+        ## still accepted, after both copies have been tried in the stronger
+        ## order and after saying so: the volume is mountable but unverified, and
+        ## its owner needs to know the integrity guarantee is not in force.
+        let primary: Bytes = self._read_superblock_copy(0)
+        if bytes_len(primary) >= 428:
+            let sb = superblock.deserialize_superblock(primary)
+            if self._superblock_ok(sb):
+                return primary
+        let mirror: Bytes = self._read_superblock_copy(superblock.SUPERBLOCK_MIRROR_BLK)
+        if bytes_len(mirror) >= 428:
+            let sb = superblock.deserialize_superblock(mirror)
+            if self._superblock_ok(sb):
+                print("VFS: superblock at block 0 is unusable; mounted from the mirror at block "
+                      + str(superblock.SUPERBLOCK_MIRROR_BLK) + ".")
+                return mirror
+        ## Neither verifies. Take whichever has the right magic, and say plainly
+        ## that it was taken on trust.
+        if bytes_len(primary) >= 428:
+            let sb = superblock.deserialize_superblock(primary)
+            if sb.magic == superblock.SAGEFS_MAGIC:
+                print("VFS: superblock checksum does not verify and neither does its mirror; "
+                      + "mounted on the magic alone. This volume predates checksummed "
+                      + "superblocks, or it is damaged.")
+                return primary
+        if bytes_len(mirror) >= 428:
+            let sb = superblock.deserialize_superblock(mirror)
+            if sb.magic == superblock.SAGEFS_MAGIC:
+                print("VFS: mounted from the mirror at block "
+                      + str(superblock.SUPERBLOCK_MIRROR_BLK) + " on its magic alone; its "
+                      + "checksum does not verify.")
+                return mirror
+        return primary
+
+    proc _superblock_ok(self, sb) -> Bool:
+        if sb.magic != superblock.SAGEFS_MAGIC:
+            return false
+        return sb.verify_checksum()
+
     proc mount(self) -> Bool:
         var raw: Bytes = bytes()
 
         if imgio._is_block_device(self.image_path):
-            let header = imgio.read_image_exact(self.image_path, superblock.SUPERBLOCK_HEADER_SIZE)
+            let header = self._load_superblock()
             if bytes_len(header) < 428:
                 print("VFS: image too small (" + str(bytes_len(header)) + " bytes)")
                 return false
             self.sb = superblock.deserialize_superblock(header)
             if self.sb.magic != superblock.SAGEFS_MAGIC:
-                print("VFS: bad magic 0x" + str(self.sb.magic) + " (expected 0x" + str(superblock.SAGEFS_MAGIC) + ")")
+                print("VFS: neither the superblock nor its mirror at block "
+                      + str(superblock.SUPERBLOCK_MIRROR_BLK) + " is readable.")
                 return false
             let needed = self.sb.image_size
             let bs = self._init_block_size()
@@ -403,13 +475,14 @@ class VFS:
             ##
             ## The superblock has to be parsed off the header before the size is
             ## known, so that read comes first and the rest is sized from it.
-            let header = imgio.read_image_range(self.image_path, 0, superblock.SUPERBLOCK_HEADER_SIZE)
+            let header = self._load_superblock()
             if bytes_len(header) < 428:
                 print("VFS: image too small (" + str(bytes_len(header)) + " bytes)")
                 return false
             self.sb = superblock.deserialize_superblock(header)
             if self.sb.magic != superblock.SAGEFS_MAGIC:
-                print("VFS: bad magic 0x" + str(self.sb.magic) + " (expected 0x" + str(superblock.SAGEFS_MAGIC) + ")")
+                print("VFS: neither the superblock nor its mirror at block "
+                      + str(superblock.SUPERBLOCK_MIRROR_BLK) + " is readable.")
                 return false
             let rneeded = self.sb.inode_entry_start_blk * self.sb.block_size + self.sb.inode_entry_byte_size
             ## The window is the metadata region only; data blocks are read from and
@@ -421,10 +494,19 @@ class VFS:
         if bytes_len(raw) < 428:
             print("VFS: image too small (" + str(bytes_len(raw)) + " bytes)")
             return false
-        self.sb = superblock.deserialize_superblock(raw)
-        if self.sb.magic != superblock.SAGEFS_MAGIC:
-            print("VFS: bad magic 0x" + str(self.sb.magic) + " (expected 0x" + str(superblock.SAGEFS_MAGIC) + ")")
-            return false
+        ## Do not re-derive the superblock from the metadata region here.
+        ##
+        ## `raw` starts at offset 0, so this undid the mirror: a volume whose
+        ## block 0 was torn had already loaded its superblock from block 1 and
+        ## was about to replace it with the torn copy read back out of the
+        ## region. The superblock decided above -- primary or mirror -- is the
+        ## one that governs where everything else lives, so it is the one to keep.
+        ## The region's own header is checked, but only to report a volume that
+        ## is damaged in a way the mirror cannot explain.
+        let region_sb = superblock.deserialize_superblock(raw)
+        if region_sb.magic != superblock.SAGEFS_MAGIC and self.sb.magic == superblock.SAGEFS_MAGIC:
+            print("VFS: the metadata region does not start with a superblock; block 0 is "
+                  + "damaged and the superblock was taken from its mirror.")
 
         self.image_buf = raw
         self.blocks_growable = true
@@ -968,6 +1050,22 @@ class VFS:
         var i = 0
         while i < bytes_len(sb_bytes) and i < bs:
             bytes_set(self.image_buf, i, bytes_get(sb_bytes, i))
+            i = i + 1
+        ## Stamp the mirror as well. Primary first, then the mirror: a crash
+        ## between the two leaves the mirror holding the *previous* complete
+        ## superblock, which is still mountable, whereas the other order would
+        ## leave the mirror holding a half-written one and the primary intact --
+        ## also fine, but then the primary is the one that can be torn by the very
+        ## next crash and the mirror is stale. Writing primary first keeps the
+        ## mirror one commit behind, which is what a mirror is for.
+        ##
+        ## This used to write only block 0 while the README claimed dual
+        ## mirroring, so a crash during the superblock write -- the one write that
+        ## decides where everything else lives -- left nothing to fall back to.
+        let mirror_off: Int = superblock.SUPERBLOCK_MIRROR_BLK * bs
+        i = 0
+        while i < bytes_len(sb_bytes) and i < bs:
+            bytes_set(self.image_buf, mirror_off + i, bytes_get(sb_bytes, i))
             i = i + 1
         self.mounted = false
         self.fds = []

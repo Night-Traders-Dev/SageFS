@@ -57,6 +57,25 @@ let DEFAULT_SEGMENT_SIZE: Int = 512
 ## Number of bytes needed to read the superblock header (including image_size,
 ## inode area and journal region fields)
 let SUPERBLOCK_HEADER_SIZE: Int = 480
+## Where the superblock actually ends on disk.
+##
+## serialize() writes the per-block checksum region's pointer at 480..491, past
+## the 480-byte header proper, and every reader fetched exactly
+## SUPERBLOCK_HEADER_SIZE -- so those bytes were written and never read back. The
+## consequence was quiet and cumulative: a freshly formatted volume recorded
+## checksums, and after one remount sb.csum_start_blk came back as 0, _csum_region()
+## returned nil, and _record_csum() became a silent no-op. Scrub on such a volume
+## reported "stores no per-block checksum region" and could verify nothing. Each
+## remount degraded the volume's integrity coverage a little further.
+##
+## Reading a few more bytes is the whole fix; no field moved, so the checksum of
+## every existing volume is unchanged.
+let SUPERBLOCK_CSUM_FIELD_END: Int = 492
+## The superblock is kept twice, at block 0 and block 1. The primary is written
+## first and the mirror immediately after, so a crash during the primary's write
+## leaves the mirror holding the last complete superblock. Neither is written in
+## place over the other: each unmount stamps both.
+let SUPERBLOCK_MIRROR_BLK: Int = 1
 
 ## Byte offsets of the two superblock copies
 let SUPERBLOCK_OFFSET: Int = 0
@@ -860,7 +879,7 @@ proc deserialize_superblock(buf: Bytes) -> SageFSSuperblock:
     ## existed carries the same version number, so reading 8 bytes past its
     ## shorter superblock would pick up whatever follows it. Zero means "no
     ## region", which is the honest answer for such a volume.
-    if bytes_len(buf) >= 496:
+    if bytes_len(buf) >= SUPERBLOCK_CSUM_FIELD_END:
         sb.csum_start_blk = read_le64(buf, 480)
         sb.csum_block_count = read_le32(buf, 488)
     else:
@@ -1314,11 +1333,22 @@ proc create_superblock(total_blocks: Int, label: String, block_size: Int, segmen
     sb.block_size = block_size
     sb.segment_size = segment_size
     sb.total_blocks = total_blocks
-    sb.total_segments = total_segments
+    ## Whole numbers only. Both of these are integer fields on disk, and the
+    ## checksum covers them: serialize() hashes the in-memory value, and
+    ## deserialize() reads back the truncated one. Holding 127.875 here means the
+    ## stored checksum describes a superblock that is not the one on disk, so
+    ## verify_checksum() fails on every volume mkfs produced -- and it failed
+    ## silently, because mount only ever checked the magic and only an unmount
+    ## rewrote the superblock, which is the only reason any volume ever passed.
+    ##
+    ## Callers divide, and this runtime's `/` yields a fraction, so the truncation
+    ## belongs here rather than at every call site.
+    let total_segments_int: Int = int(total_segments)
+    sb.total_segments = total_segments_int
 
     ## Free segments = total minus metadata overhead
     let main_start_seg: Int = int(layout["main_start"] / segment_size)
-    sb.free_segments = total_segments - main_start_seg
+    sb.free_segments = total_segments_int - main_start_seg
     if sb.free_segments < 0:
         sb.free_segments = 0
 
