@@ -1,5 +1,6 @@
 import superblock
 import imgio
+import segment
 
 ## Superblock layout invariants for the v1.5 inode-table fields.
 ##
@@ -100,6 +101,28 @@ legacy.inode_root_blk = 0
 legacy.inode_root_generation = 0
 check("zero inode root parses as unset",
       superblock.deserialize_superblock(legacy.serialize()).inode_root_blk, 0)
+
+## The layout budgets the SIT region with the same entry size the SIT reader
+## uses. These were two separate numbers -- 64 in the layout, 72 in the entry --
+## so the region came out 12.5% too small and the tail of the table ran into
+## the region allocated after it. Pin them together: the entry is segno (4) +
+## valid_blocks (4) + a 64-byte validity bitmap, and the layout must budget
+## exactly that.
+check("SIT entry is segno(4) + valid_blocks(4) + bitmap(64)",
+      segment.SIT_ENTRY_SIZE, 72)
+## The size has to be tested at a volume where the segment rounding cannot hide
+## the shortfall: the region is rounded up to whole segments, so on a small
+## volume a 12.5%-small budget still lands inside the region by a wide margin
+## and the assertion passes against the bug. A 1 TB volume is the point where
+## the margin stops covering the difference.
+let big_blocks = 1048576 * 256
+let sit_layout = superblock.compute_layout(big_blocks, 4096, superblock.DEFAULT_SEGMENT_SIZE)
+let sit_region_bytes = (sit_layout["ssa_start"] - sit_layout["sit_start"]) * 4096
+let seg_count = int(big_blocks / superblock.DEFAULT_SEGMENT_SIZE)
+check("SIT region holds every segment's entry at 1 TB",
+      sit_region_bytes >= seg_count * segment.SIT_ENTRY_SIZE, true)
+check("SSA starts after the SIT, not inside it",
+      sit_layout["ssa_start"] > sit_layout["sit_start"], true)
 
 print("  Results: " + str(passed) + "/" + str(passed + failed) + " passed")
 if failed > 0:

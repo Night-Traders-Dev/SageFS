@@ -27,6 +27,7 @@
 
 import sys
 import checksum
+import segment
 
 # ---------------------------------------------------------------------------
 # Constants — Magic, version, sizes
@@ -290,11 +291,17 @@ proc compute_layout(total_blocks: Int, block_size: Int, segment_size: Int) -> Di
     ## size anyway, and a fixed region keeps the layout reproducible.
 
     ## ------------------------------------------------------------------
-    ## SIT: one bit per segment (valid/invalid) plus per-segment metadata.
-    ## We budget 64 bytes per segment entry (type, valid-block-count, etc.)
-    ## and round up to full blocks.
+    ## SIT: one bit per segment (valid/invalid) plus per-segment metadata,
+    ## rounded up to full blocks.
+    ##
+    ## The entry size is SIT's own, not a number written out again here. This
+    ## budgeted 64 bytes against a 72-byte entry, so the region came out 12.5%
+    ## too small: the last eighth of the entries ran past the end of the SIT and
+    ## into whatever was allocated after it, and the SIT reader bounds its reads
+    ## against the image rather than against this region, so those entries
+    ## deserialised from the neighbouring region's bytes.
     ## ------------------------------------------------------------------
-    let sit_entry_size: Int = 64
+    let sit_entry_size: Int = segment.SIT_ENTRY_SIZE
     let sit_bytes: Int = total_segments * sit_entry_size
     var sit_blocks: Int = int(sit_bytes / block_size)
     if sit_bytes % block_size != 0:
