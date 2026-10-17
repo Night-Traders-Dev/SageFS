@@ -248,7 +248,6 @@ class Journal:
         let total: Int = bytes_len(raw)
 
         var records: Array = []
-        var records: Array = []
         var committed: Dict[String, Bool] = {}
         var aborted: Dict[String, Bool] = {}
 
