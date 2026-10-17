@@ -8,6 +8,8 @@
 
 import sys
 import fileio
+import vfs
+import mkfs
 import scrub
 from superblock import SAGEFS_MAGIC
 
@@ -206,6 +208,66 @@ proc test_large_volume_coverage():
     check_eq("all 256 blocks examined", r.blocks_examined, 256)
     check_eq("full coverage on a larger volume", r.coverage_pct(), 100)
 
+proc contains_text(hay: String, needle: String) -> Bool:
+    if len(needle) == 0:
+        return true
+    var i: Int = 0
+    while i + len(needle) <= len(hay):
+        var matched = true
+        var j: Int = 0
+        while j < len(needle):
+            if hay[i + j] != needle[j]:
+                matched = false
+            j = j + 1
+        if matched:
+            return true
+        i = i + 1
+    return false
+
+proc test_low_coverage_is_not_a_pass():
+    ## A scrub against the on-disk checksum region can only examine blocks that
+    ## have a recorded checksum, which is a bounded window and normally a tiny
+    ## fraction of a volume. Reporting "every examined block matches" as
+    ## `Status: OK` made a check that looked at one block out of 65472 read as
+    ## one that cleared the disk. The verdict has to name the scope.
+    build_image("/tmp/scrub_cov.img", 256, 4096, 0)
+    ## Corrupt a data block so the region has exactly one recorded entry.
+    let r0 = scrub.Scrubber("/tmp/scrub_cov.img").scrub("")
+    check_eq("an empty checksum region is inconclusive", r0.verdict, scrub.SCRUB_INCONCLUSIVE)
+
+    ## Build the volume properly rather than borrowing one: format it and write
+    ## through the VFS, which is what records the checksums a checksum-region
+    ## scrub reads.
+    sys.exec("rm -f /tmp/scrub_cov2.img")
+    mkfs.format_device("/tmp/scrub_cov2.img", {"device": "/tmp/scrub_cov2.img",
+                         "size_mb": 256, "label": "Cov", "block_size": 4096,
+                         "segment_size": 512, "force": true, "check": false})
+    let fs = vfs.VFS("/tmp/scrub_cov2.img")
+    fs.mount()
+    let fd = fs.create_file("/cov.bin")
+    var payload = bytes()
+    var i: Int = 0
+    while i < 32768:
+        bytes_push(payload, 65)
+        i = i + 1
+    fs.write(fd, payload)
+    fs.close(fd)
+    fs.unmount()
+    let r = scrub.Scrubber("/tmp/scrub_cov2.img").scrub("")
+    if r.blocks_examined < r.total_blocks:
+        check_eq("partial coverage is not a pass", r.verdict, scrub.SCRUB_INCONCLUSIVE)
+        check_eq("no mismatches were found", r.mismatches, 0)
+        check("coverage below the threshold is reported", r.coverage_pct() < scrub.MIN_COVERAGE_PCT)
+        ## The message has to carry the scope, because that is the whole point:
+        ## an operator reading the verdict needs to know what was not looked at.
+        var mentions = false
+        for m in r.messages:
+            if contains_text(m, "unverified"):
+                mentions = true
+        check_eq("the scope is named in the messages", mentions, true)
+    else:
+        check_eq("full coverage scrubs clean", r.verdict, scrub.SCRUB_OK)
+
 proc test_result_dict_shape():
     ## Scripts consume this; the keys are part of the interface.
     build_image("/tmp/scrub_d1.img", 16, 512, 0)
@@ -247,6 +309,7 @@ proc main():
     test_geometry_mismatch_rejected()
     test_block_size_mismatch_rejected()
     test_large_volume_coverage()
+    test_low_coverage_is_not_a_pass()
     test_result_dict_shape()
     test_algo_names()
     cleanup()

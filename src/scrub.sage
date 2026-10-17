@@ -205,6 +205,24 @@ class Scrubber:
             return r
         if mismatches > 0 or unreadable > 0:
             r.verdict = SCRUB_DAMAGE
+            return r
+        ## Coverage is part of the verdict here too, not just in reference mode.
+        ##
+        ## The checksum region records the blocks that were written, so a healthy
+        ## volume reports a low count against its total: 4 of 65472 is normal and
+        ## not a sign of anything. But "every examined block matches" is not a
+        ## statement about the volume, and printing it as `Status: OK` made an
+        ## operator read a check that looked at four blocks as one that cleared
+        ## the disk. MIN_COVERAGE_PCT is 90, which this mode can never reach by
+        ## construction -- the point is not the threshold, it is that a bounded
+        ## scope has to be named rather than presented as a pass.
+        if r.coverage_pct() < MIN_COVERAGE_PCT:
+            r.verdict = SCRUB_INCONCLUSIVE
+            r.note("verified " + str(r.blocks_examined) + " of " + str(r.total_blocks)
+                   + " blocks (" + str(r.coverage_pct()) + "%); the checksum region holds "
+                   + "checksums for written blocks only, so the rest are unverified. "
+                   + "Nothing mismatched -- but this is not a pass over the volume. "
+                   + "Scrub against a reference image to cover it end to end.")
         return r
 
     ## scrub — Verify the volume against a reference image.

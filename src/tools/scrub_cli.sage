@@ -62,9 +62,9 @@ proc main(args: Array):
         print "  - " + m
 
     if r.verdict == scrub.SCRUB_OK:
-        print "  Status: OK -- every examined block matches the reference"
+        print "  Status: OK -- every block the checksum region covers matches"
     elif r.verdict == scrub.SCRUB_INCONCLUSIVE:
-        print "  Status: INCONCLUSIVE -- nothing was verified; this is not a pass"
+        print "  Status: INCONCLUSIVE -- see above for the scope covered; this is not a pass"
     elif r.verdict == scrub.SCRUB_DAMAGE:
         print "  Status: FAILED -- damage found; run fsck"
     else:
