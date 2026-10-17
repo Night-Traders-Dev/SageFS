@@ -724,9 +724,29 @@ volume: the region is rounded up to whole segments, so below roughly half a
 terabyte the shortfall hides inside the rounding. The regression test is sized
 to 1 TB for that reason.
 
-**13. The NAT, SIT, SSA and checkpoint packs are never persisted.** They are
-in-memory structures that die at unmount, despite `compute_layout()` reserving
-regions for them.
+**13. Partly fixed; the rest is now stated precisely rather than left vague.**
+The entry used to group four things as "in-memory structures that die at
+unmount", which is accurate for three of them and wrong about the fourth:
+
+- **SIT — persisted now.** `mount()` reads it (`segment.load_sit`) and `unmount()`
+  writes it (`segment.save_sit`), so the segment validity bitmap a mount uses to
+  avoid handing out blocks the previous session still owns survives a remount.
+  A bitmap that cannot be written is reported rather than silently swallowed.
+- **NAT — not persisted, and nothing would notice.** `NodeAddressTable` is
+  constructed at mount and `prefill_free_nids()` is called on it, but no path
+  resolves a nid back to a block: `_alloc_block_addr()` returns the physical
+  block alongside the nid, and callers use that. Data placement is carried by
+  extents, which *are* persisted. So the gap is latent rather than active — it
+  would bite the moment something started treating the NAT as authoritative.
+- **SSA — not implemented at all.** `compute_layout()` reserves the region and
+  `ssa_start_blk` is recorded, but nothing outside comments and the layout
+  arithmetic mentions it. There is no reader, no writer, and no code to persist.
+- **Checkpoint packs — not implemented.** The superblock carries
+  `checkpoint_ver` at offset 52 and that is the whole of it: no pack is written
+  by `mkfs` and none is read back.
+
+Worth separating "gap with no current impact" from "never written", because the
+first is a bug waiting to be triggered and the second is a feature.
 
 **14. ~~A read-only `open()` could truncate a file to zero bytes.~~ Fixed.**
 `_persist_all()` skips any inode with no inline data **and** `size == 0`, so an
