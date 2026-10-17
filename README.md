@@ -232,10 +232,27 @@ the module loop in `Known issues` lists the command.
 - ❌ **Reflink copies** — not implemented
 
 ### 🔐 Security
-- ❌ **AES-256-XTS / AES-256-CTS** — not implemented. `encrypt.sage` is a
-  repeating-key XOR stream cipher, and `VFS.mount()` constructs it with an
-  **empty** master key. It is not AES, has no KDF, and is not in the I/O path.
-  Do not use it to protect anything.
+- ❌ **AES-256-XTS / AES-256-CTS** — not implemented, and it no longer claims to
+  be. `encrypt.sage` is a repeating-key XOR stream — a Vigenere construction,
+  broken by Kasiski examination, and the per-inode key derivation does not help
+  because the keystream is still repeating. It announced itself as
+  `ENCRYPT_AES256_XTS` with filename algorithm "AES-256-CTS", so `get_stats()`
+  and the on-disk format byte reported a cipher that does not exist. The
+  identifiers now name what is implemented (`ENCRYPT_REPEATING_XOR`, value 2;
+  value 1 stays reserved so the byte is unambiguous later).
+
+  `VFS.mount()` no longer constructs an `EncryptionLayer("")` at all. It used to,
+  so that `self.encrypt` was never nil — nothing called it, so files were stored
+  in the clear, but an object sitting there with a key field made the volume look
+  encrypted to anyone reading the mount path, and a future caller reaching for it
+  would have got no confidentiality while being told it had encrypted
+  something. `self.encrypt` is now nil unless a caller passes a layer with a real
+  key, and a layer built without one refuses to pretend: it reports
+  `ENCRYPT_NONE`, because an empty master key derives an empty per-inode key and
+  would XOR every byte against zero, storing the plaintext under a format byte
+  claiming encryption.
+
+  Do not use any of this to protect anything.
 
 ### 🔗 Multi-Device
 - ⚠️ **RAID address mapping** — `raid.sage` computes striping geometry and parity

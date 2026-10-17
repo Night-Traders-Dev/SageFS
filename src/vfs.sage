@@ -633,8 +633,20 @@ class VFS:
         if self.dedup == nil:
             self.dedup = dedup_module.DedupEngine()
 
-        if self.encrypt == nil:
-            self.encrypt = encrypt_module.EncryptionLayer("")
+        ## Deliberately no implicit encryption layer.
+        ##
+        ## This used to construct EncryptionLayer("") -- an empty master key --
+        ## so that self.encrypt was never nil. Nothing ever called it, so files
+        ## were stored in the clear, but the object sitting there with a key
+        ## field made the volume look encrypted to anyone reading the mount path,
+        ## and a future caller reaching for self.encrypt would have got a
+        ## repeating-key XOR stream that produces no confidentiality at all while
+        ## reporting that it had encrypted something.
+        ##
+        ## Leaving it nil makes the real state visible. A caller that wants
+        ## encryption passes a layer with a real key to VFS(), which encrypt.sage
+        ## will refuse to pretend about if it is a repeating-key cipher with an
+        ## empty key.
 
         if self.raid == nil:
             self.raid = raid_module.RaidEngine(0)
