@@ -39,7 +39,7 @@ Status markers used below:
 | ⚠️ | implemented, but not currently called by any I/O path |
 | ❌ | stubbed, simulated, or not implemented |
 
-**Tests: 46/46 files, 1506 assertions, all passing** under the bytecode VM
+**Tests: 46/46 files, 1521 assertions, all passing** under the bytecode VM
 (`./sagemake test`). A test file that asserts nothing is reported as a failure
 rather than passing silently. The C backend compiles all 33 modules, but the assertion
 suite is run on the bytecode VM only, so a native regression would not be caught
@@ -67,6 +67,14 @@ the module loop in `Known issues` lists the command.
 - ✅ **Dual superblock mirroring** — primary at block 0, mirror at block 1. This
   did not exist; only block 0 was ever written, under a claim that it did. Mount
   now reads the primary, falls back to the mirror, and unmount stamps both.
+  The mirror is at block 1, not at byte 4096: `block_size` is a real field, so
+  its byte offset is that field's value, and a volume formatted at 8192 keeps its
+  mirror at 8192. Bootstrapping the stride from the primary does not work,
+  because the primary is the copy that may be torn — tearing it destroys the
+  block_size along with everything else — so recovery tries each of the six
+  strides the format permits and accepts the one that yields a verifying copy.
+  The constant `SUPERBLOCK_MIRROR_OFFSET = 4096`, which encoded exactly the wrong
+  assumption, is removed rather than corrected.
   Acceptance requires the magic *and* a verifying checksum — magic alone is what
   a torn write leaves behind, which is the case a mirror exists for. A volume
   whose neither copy verifies is still mounted on the magic, loudly, because
