@@ -782,10 +782,11 @@ class VFS:
             let l_mode: Int = le["mode"]
             let l_size: Int = le["size"]
             let l_data: String = le["data"]
+            let l_flags: Int = le["flags"]
             if len(l_name) == 0:
                 let target = self.inode.get_inode(l_ino)
                 if target == nil:
-                    self._ensure_stub_inode(l_ino, l_mode, l_data, l_size)
+                    self._ensure_stub_inode(l_ino, l_mode, l_data, l_size, l_flags)
                 else:
                     ## Loading persisted state is not a modification, so the inode
                     ## is deliberately left clean. Marking it dirty here made every
@@ -796,6 +797,19 @@ class VFS:
                     ## path gets its dirty set separately, via mark_all_dirty().
                     target.set_inline_data(l_data)
                     target.size = l_size
+                    ## Restore the feature bits, not just the payload. A file whose
+                    ## on-disk entry is compressed must come back marked compressed,
+                    ## or the read path hands the caller its encoded bytes.
+                    ##
+                    ## OR rather than assign: set_inline_data() has just set the
+                    ## inline-data bit, and assigning l_flags over the whole word
+                    ## wiped it. mkfs writes README.txt with flags 0, so on every
+                    ## mount its inode lost the inline bit, is_inline() went false,
+                    ## and the read path fell through to the extent table -- which
+                    ## has nothing for an inline file -- so the file read back as
+                    ## zero bytes. Assignment is right for the bits that come off
+                    ## disk and wrong for the ones the loader itself just set.
+                    target.flags = target.flags | l_flags
             i = i + 1
 
         i = 0
@@ -867,7 +881,7 @@ class VFS:
             return self.ino_path_cache[key]
         return ""
 
-    proc _ensure_stub_inode(self, ino: Int, mode: Int, inline_data: String, size: Int):
+    proc _ensure_stub_inode(self, ino: Int, mode: Int, inline_data: String, size: Int, flags: Int = 0):
         if self.inode.get_inode(ino) != nil:
             return
         let nid: Int = self.inode.nat_table.allocate_nid()
@@ -881,6 +895,9 @@ class VFS:
             stub.set_flag(inode_module.INODE_FLAG_INLINE_DENTRY)
         if len(inline_data) > 0:
             stub.set_inline_data(inline_data)
+        ## OR for the same reason as the non-stub path: set_inline_data() above sets
+        ## the inline bit, and a plain assignment would clear it again.
+        stub.flags = stub.flags | flags
         ## Size must be restored whether or not there is inline data. A
         ## block-mapped file has an empty inline payload and a non-zero size, so
         ## gating this on the payload left every such file reporting size 0
@@ -1047,7 +1064,7 @@ class VFS:
             if inode_obj == nil:
                 continue
             self.itable.put(inode_obj.ino, inode_obj.mode, inode_obj.size, "",
-                            inode_obj.get_inline_data())
+                            inode_obj.get_inline_data(), inode_obj.flags)
             written = written + 1
         if journalled:
             self.journal_stage = false
@@ -1064,7 +1081,7 @@ class VFS:
                     if inode_obj == nil:
                         continue
                     self.itable.put(inode_obj.ino, inode_obj.mode, inode_obj.size, "",
-                                    inode_obj.get_inline_data())
+                                    inode_obj.get_inline_data(), inode_obj.flags)
         if full_set:
             self.inode_area_migration = false
         self.inode.checkpoint()
@@ -1361,9 +1378,22 @@ class VFS:
             if inode_obj != nil:
                 inode_obj.size = 0
                 self.inode.update_inode(ino)
+        ## O_APPEND positions at end-of-file.
+        ##
+        ## This was defined and never consulted: every descriptor started at pos 0
+        ## regardless, so opening a file with O_APPEND and writing to it overwrote
+        ## from the beginning and silently dropped everything past the end of what
+        ## was written. The file came back the length of the last write, with a
+        ## plausible-looking prefix. Appends are not a rare request, so this was
+        ## reachable from ordinary use.
+        var start_pos: Int = 0
+        if (flags & O_APPEND) != 0:
+            let append_inode = self.inode.get_inode(ino)
+            if append_inode != nil:
+                start_pos = append_inode.size
         let fd: Int = self.next_fd
         self.next_fd = self.next_fd + 1
-        push(self.fds, FileDescriptor(ino, flags, 0))
+        push(self.fds, FileDescriptor(ino, flags, start_pos))
         return fd
 
     proc close(self, fd: Int) -> Bool:
@@ -1445,6 +1475,14 @@ class VFS:
         let written: Int = bytes_len(data)
         if written == 0:
             return 0
+        ## O_APPEND means "write at the current end", not "write where the
+        ## descriptor happens to be sitting", so re-seek before each write. Doing
+        ## this only at open() would still overwrite if anything else grew the file
+        ## in between.
+        if (f.flags & O_APPEND) != 0:
+            let append_inode = self.inode.get_inode(f.ino)
+            if append_inode != nil:
+                f.pos = append_inode.size
         let new_size = f.pos + written
         ## Storage class is decided by the file's current state, not by the size of
         ## this particular write.
@@ -1467,12 +1505,24 @@ class VFS:
         ## return value was ignored here. Writing 3000 bytes and then 1000 more
         ## reported 3000 and 1000 written, then read back 3000. A file that
         ## outgrew the inline limit lost everything past it, silently.
+        ## Hex doubles the stored payload, so the limit is on the *encoded* length.
+        ## Compression only shrinks it, so sizing on the plain length is the
+        ## conservative choice: a file that fits uncompressed still fits compressed.
         let fits_inline: Bool = (new_size * 2) <= inode_module.INLINE_DATA_MAX
         ## A file that already has extents stays block-mapped: its bytes live in
         ## blocks, and routing it through the inline path would mean reassembling
         ## the whole file only to re-encode it.
         if fits_inline and not has_extents:
-            let current: Bytes = self._hex_to_bytes(inode_obj.get_inline_data())
+            var current: Bytes = self._hex_to_bytes(inode_obj.get_inline_data())
+            ## Decode first, then merge.
+            ##
+            ## `current` is whatever is stored, so for a compressed file it is the
+            ## *encoded* stream. Merging into that splices encoded and plain bytes
+            ## together and the file reads back as garbage of roughly the right
+            ## length. This has to happen before the loop below, which consumes
+            ## `current`.
+            if inode_obj.has_flag(inode_module.INODE_FLAG_COMPRESSED):
+                current = self._decode_inline_payload(inode_obj, current)
             ## Merge in bytes, not characters.
             ##
             ## This built the payload with `new_data + chr(byte)`. chr(0) is an
@@ -1490,7 +1540,9 @@ class VFS:
             while i < written:
                 bytes_set(merged, f.pos + i, bytes_get(data, i))
                 i = i + 1
-            let hex_data: String = self._bytes_to_hex(merged)
+            ## Compress before storing. `merged` is the plain byte content.
+            let stored: Bytes = self._maybe_compress_inline(inode_obj, merged)
+            let hex_data: String = self._bytes_to_hex(stored)
             if not inode_obj.set_inline_data(hex_data):
                 ## fits_inline makes this unreachable, but a silent refusal would
                 ## drop the write entirely, so fail loudly instead.
@@ -1989,6 +2041,45 @@ class VFS:
         if dict_has(self.content_cache, str(ino)):
             dict_delete(self.content_cache, str(ino))
 
+    ## Decode an inline payload that may be stored compressed.
+    ##
+    ## The compressed flag is persisted in the inode entry (see
+    ## imgio.encode_inode_entry), which is the whole reason this is correct
+    ## across a remount. Returning the raw bytes here when the flag is set would
+    ## hand the caller the *encoded* stream, which is not the file -- so this
+    ## falls back to returning the raw bytes only if decompression fails, and
+    ## says so, because silently handing back the encoded form is the failure
+    ## this wiring exists to prevent.
+    proc _decode_inline_payload(self, inode_obj, raw: Bytes) -> Bytes:
+        if not inode_obj.has_flag(inode_module.INODE_FLAG_COMPRESSED):
+            return raw
+        if self.compress == nil:
+            return raw
+        let out: Bytes = self.compress.decompress(raw)
+        if bytes_len(out) == 0 and bytes_len(raw) > 0:
+            print("SageFS: inline payload is marked compressed but did not decode; "
+                  + "returning the stored bytes.")
+            return raw
+        return out
+
+    ## Compress an inline payload if that actually saves space.
+    ##
+    ## Returns the bytes to store and sets the compressed flag on the inode when
+    ## compression won. Incompressible data is stored verbatim with the flag
+    ## clear, so a file is never larger on disk than it was on the way in, and a
+    ## later decompress cannot be attempted on data that was never encoded.
+    proc _maybe_compress_inline(self, inode_obj, plain: Bytes) -> Bytes:
+        inode_obj.clear_flag(inode_module.INODE_FLAG_COMPRESSED)
+        if self.compress == nil:
+            return plain
+        if bytes_len(plain) == 0:
+            return plain
+        let packed: Bytes = self.compress.compress(plain, compress_module.COMPRESS_RLE)
+        if bytes_len(packed) >= bytes_len(plain):
+            return plain
+        inode_obj.set_flag(inode_module.INODE_FLAG_COMPRESSED)
+        return packed
+
     proc read_inode_data(self, ino: Int) -> Bytes:
         let inode_obj = self.inode.get_inode(ino)
         if inode_obj == nil:
@@ -1998,7 +2089,8 @@ class VFS:
             ## _decode_dir_data); regular files were not, and chr(0) is an empty
             ## String, so a zero byte in a small file was dropped on the way in and
             ## the file came back short. One persisted field, two conventions.
-            return self._hex_to_bytes(inode_obj.get_inline_data())
+            let raw: Bytes = self._hex_to_bytes(inode_obj.get_inline_data())
+            return self._decode_inline_payload(inode_obj, raw)
         if self.content_cache != nil and dict_has(self.content_cache, str(ino)):
             let hit = self.content_cache[str(ino)]
             if bytes_len(hit) > 0:

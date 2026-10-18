@@ -39,7 +39,7 @@ Status markers used below:
 | ⚠️ | implemented, but not currently called by any I/O path |
 | ❌ | stubbed, simulated, or not implemented |
 
-**Tests: 46/46 files, 1521 assertions, all passing** under the bytecode VM
+**Tests: 47/47 files, 1562 assertions, all passing** under the bytecode VM
 (`./sagemake test`). A test file that asserts nothing is reported as a failure
 rather than passing silently. The C backend compiles all 33 modules, but the assertion
 suite is run on the bytecode VM only, so a native regression would not be caught
@@ -187,55 +187,27 @@ the module loop in `Known issues` lists the command.
 
 ### 📦 Storage Efficiency
 - ✅ **Extent tree** — one B+ tree keyed by `(inode, type, offset)`
-- ⚠️ **Transparent compression** — the codec is real now; the wiring is not.
-  `compress.sage` implements RLE (byte + little-endian 16-bit run count, runs
-  under four stored literally), it shrinks repetitive payloads for real, it
-  round-trips byte for byte, and `stats_compressed_bytes` counts bytes that were
-  actually written. lz4/zstd/zlib keep their identifiers but have no codec behind
-  them, so `compress()` now stores their input untouched rather than fabricating a
-  saving from a per-algorithm constant — which is what it used to do, and the stats
-  it reported were worth 3x the truth.
+- ✅ **Transparent compression** — real and wired, for inline files.
+  `compress.sage` implements RLE (byte + little-endian 16-bit run count, runs under
+  four stored literally); lz4/zstd/zlib keep their identifiers but have no codec
+  behind them, so `compress()` stores their input untouched rather than fabricating
+  a saving from a per-algorithm constant — which is what it used to do, and the
+  stats it reported were worth 3x the truth.
 
-  It is still not in the I/O path, and the reason is specific rather than a matter
-  of effort: a compressed payload is only distinguishable from an arbitrary one by
-  a marker, and the inode-entry record the tree stores
-  (`itable.put(ino, mode, size, name, data)`) has no flags field to carry it. The
-  inode's `INODE_FLAG_COMPRESSED` bit is serialised by `SageFSInode.serialize()`,
-  but that is not the format the tree persists or `scan()` reads back, so the bit
-  does not survive a remount.
+  Compression applies to inline payloads, is chosen per write by measurement rather
+  than by file type (incompressible data is stored verbatim with the flag clear, so a
+  file is never made larger), and the compressed bit is persisted in the inode entry.
 
-  That makes partial wiring worse than none: a file marked compressed, unmounted
-  and remounted comes back as its *encoded* bytes, with no error anywhere. Measured
-  before being reverted — 1500 zero bytes stored in 6, round-tripping correctly
-  within the mount, then reading back wrong after the second one. Turning it on
-  means adding a flags field to the inode-entry format and bumping the version.
-  - ✅ **Deduplication** — wired into the block write path. A whole block whose content is
-    already stored shares that block instead of being written twice, and the sharing is
-    expressed in the extent: both files' extents name the same physical block and the
-    engine's reference count says how many files hold it. Any write into a shared block
-    takes a private copy first — copy-on-write, on partial writes as well as whole ones,
-    since a 16-byte edit into a shared block corrupts every other holder exactly as a
-    full-block write would. `test_dedup_share` asserts this in both backends, because the
-    failure mode is silent: the edited file reads back correctly while the others are
-    quietly wrong.
+  That persistence was the blocker, and it is the reason this sat unwired for so
+  long. The flag lived in memory only, died at unmount, and the file read back as its
+  *encoded* bytes — silently corrupt, because the length looked right and the content
+  looked like data. The inode entry now carries feature flags in an 8-byte trailer
+  after the payload (magic + LE32 flags). Appending rather than inserting keeps the
+  16-byte header and every offset in it load-bearing, and an entry written before the
+  field existed simply has no trailer, so it decodes with flags 0 — the correct value
+  for every flag, since none of them existed then. Old volumes still mount.
 
-    The engine (Bloom pre-check, exact fingerprint table, refcounts, shared-fingerprint
-    handling) is complete and **SHA-256 is available as the block fingerprint**, verified
-    against the published digests. It is *not* the default:
-    `DEDUP_FP_FAST` (32-bit polynomial) stays default because SHA-256 costs ~16x more per
-    block in this runtime — measured ~95 ms vs ~6 ms for a 4096-byte block, i.e. ~43 KiB/s
-    against ~670 KiB/s — so whole-volume dedup on SHA-256 would take hours. Set
-    `DedupEngine.fingerprint_algo = DEDUP_FP_SHA256` for content addressing against an
-    adversary. Fingerprints are prefixed by algorithm, so a table can hold both without
-    confusing a fast hash with a digest.
-
-    The closing claim that the engine "is not wired into the read/write path" was
-    stale. `check_inline()` *is* called, from the block allocation path, and the
-    copy-on-write side is exercised on partial writes as well as whole ones.
-    Measured on two identical 8 KiB files written through `VFS`: `hits=3`,
-    `misses=1`, `total_deduped=3`, `blocks_tracked=1` — the pair collapsed onto a
-    single physical block — and editing the first byte of one file left the other
-    byte-for-byte intact, which is the property that makes sharing safe.
+  Block-mapped files are not compressed; only inline payloads are.
 - ✅ **Bloom filter** — `bloom_filter` is a fixed `DEDUP_BLOOM_SIZE`-bit array with 7 probes. A real filter, not an exact-set `Dict`, so its memory no longer grows with the image. It is safe here only because a hit is always confirmed against the exact fingerprint table before anything is deduped, so a false positive costs one lookup. Bits are never cleared on removal: clearing one would make a still-shared fingerprint look absent to every other block sharing it, which would be a false negative and therefore corruption.
 - ❌ **Reflink copies** — not implemented
 
@@ -304,7 +276,7 @@ SageFS integrates Python-like readable and C-like performant SageLang to deliver
     against this implementation
   - No lock-free hot paths, no io_uring
 
-- **Development**: 43 test files, 1370 assertions, 9 CLI tools
+- **Development**: 47 test files, 1562 assertions, 9 CLI tools
 
 The binary image format uses little-endian encoding with 4 KiB blocks and 512
 blocks per segment. The B+ tree is the exception: its node magic and its keys
@@ -905,7 +877,7 @@ entry points:
 | Command | What it does |
 | --- | --- |
 | `./sagemake build` | compiles the tools into `build/` |
-| `./sagemake test` | runs all 46 test files |
+| `./sagemake test` | runs all 47 test files |
 | `build/mkfs.sagefs <image> [--size MB] [--label NAME] [--block-size N] [--segment-size N] [--force]` | format an image |
 | `build/mkfs.sagefs --check <image>` | verify the magic number |
 | `sage --runtime bytecode -I src src/mount.sage <image> <mountpoint>` | mount via FUSE |

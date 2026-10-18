@@ -207,7 +207,14 @@ proc read_inode_entries(buf: Bytes) -> Array:
         off = entry_off + name_len + data_len
     return entries
 
-proc encode_inode_entry(ino: Int, mode: Int, size: Int, name: String, data: String) -> Bytes:
+## Magic that marks an inode entry's optional 8-byte flags trailer.
+##
+## Chosen so it cannot collide with a plausible length pair, and so a run of
+## zero bytes never matches it -- a truncated entry padded with zeros must decode
+## as trailer-less, not as trailer-bearing.
+let INODE_TRAILER_MAGIC: Int = 0x5A464C47
+
+proc encode_inode_entry(ino: Int, mode: Int, size: Int, name: String, data: String, flags: Int) -> Bytes:
     ## Serialize one inode entry to its canonical byte form.
     ##
     ## Layout (16-byte header, then payload):
@@ -216,7 +223,23 @@ proc encode_inode_entry(ino: Int, mode: Int, size: Int, name: String, data: Stri
     ##     8-11  size (LE32)
     ##    12-13  name_len (LE16)
     ##    14-15  data_len (LE16)
-    ##    16..   name bytes, then data bytes
+    ##    16..   name bytes, then data bytes, then the flags trailer
+    ##
+    ## The trailer is 8 bytes: a magic (LE32) then feature flags (LE32). It is
+    ## appended rather than inserted into the header because the header is a fixed
+    ## 16 bytes and every offset in it is load-bearing; growing it would move
+    ## name_len and data_len and make every existing volume undecodable.
+    ##
+    ## Appending after the payload keeps old volumes readable. An entry written
+    ## before this field existed simply has no trailer, the magic does not match,
+    ## and decode_inode_entry() reports flags 0 -- which is the correct value for
+    ## every flag, since none of them existed then. So a volume formatted by an
+    ## older build still mounts, and its files are correctly reported as neither
+    ## compressed nor encrypted.
+    ##
+    ## A trailer that does not match the magic is not an error either; it is
+    ## treated as absent. Being strict here would mean a corrupted tail could
+    ## refuse to read a file whose name and data are intact.
     ##
     ## This is the single codec for inode metadata on disk. Both the v1.4 fixed
     ## area and the v1.5 inode B+ tree use it, so a tree value is byte-identical
@@ -247,6 +270,15 @@ proc encode_inode_entry(ino: Int, mode: Int, size: Int, name: String, data: Stri
     while k < len(data):
         bytes_push(out, ord(data[k]))
         k = k + 1
+    ## Flags trailer: magic then flags.
+    bytes_push(out, INODE_TRAILER_MAGIC & 0xFF)
+    bytes_push(out, (INODE_TRAILER_MAGIC >> 8) & 0xFF)
+    bytes_push(out, (INODE_TRAILER_MAGIC >> 16) & 0xFF)
+    bytes_push(out, (INODE_TRAILER_MAGIC >> 24) & 0xFF)
+    bytes_push(out, flags & 0xFF)
+    bytes_push(out, (flags >> 8) & 0xFF)
+    bytes_push(out, (flags >> 16) & 0xFF)
+    bytes_push(out, (flags >> 24) & 0xFF)
     return out
 
 
@@ -294,7 +326,18 @@ proc decode_inode_entry(buf: Bytes, off: Int) -> Dict:
     entry["size"] = sz
     entry["name"] = bytes_to_string(name_bytes)
     entry["data"] = bytes_to_string(data_bytes)
-    entry["total"] = 16 + name_len + data_len
+    ## Flags trailer, if this entry has one. See encode_inode_entry(): absent or
+    ## unrecognised trailer means flags 0, not a failure.
+    var flags: Int = 0
+    var total: Int = 16 + name_len + data_len
+    let trailer_at: Int = off + total
+    if trailer_at + 8 <= bytes_len(buf):
+        let tmagic: Int = bytes_get(buf, trailer_at) | (bytes_get(buf, trailer_at + 1) << 8) | (bytes_get(buf, trailer_at + 2) << 16) | (bytes_get(buf, trailer_at + 3) << 24)
+        if tmagic == INODE_TRAILER_MAGIC:
+            flags = bytes_get(buf, trailer_at + 4) | (bytes_get(buf, trailer_at + 5) << 8) | (bytes_get(buf, trailer_at + 6) << 16) | (bytes_get(buf, trailer_at + 7) << 24)
+            total = total + 8
+    entry["flags"] = flags
+    entry["total"] = total
     return entry
 
 
@@ -318,7 +361,7 @@ proc write_inode_entry_at(buf: Bytes, offset: Int, ino: Int, mode: Int, size: In
     ## Write an inode entry at a specific offset in buf. Returns the number of
     ## bytes written (the entry size). Expands buf with zeros if offset is
     ## beyond current length.
-    let entry: Bytes = encode_inode_entry(ino, mode, size, name, data)
+    let entry: Bytes = encode_inode_entry(ino, mode, size, name, data, 0)
     let total_entry_size: Int = bytes_len(entry)
     let end_offset: Int = offset + total_entry_size
     var i: Int = bytes_len(buf)

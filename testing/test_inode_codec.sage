@@ -33,10 +33,11 @@ let SIZE: Int = 0x00112233
 let NAME: String = "entry-name"
 let DATA: String = "deadbeefcafe"
 
-let enc = imgio.encode_inode_entry(INO, MODE, SIZE, NAME, DATA)
+let enc = imgio.encode_inode_entry(INO, MODE, SIZE, NAME, DATA, 0)
 
-check("encoded length is 16 + name + data",
-      imgio.bytes_len(enc), 16 + len(NAME) + len(DATA))
+## +8 for the flags trailer.
+check("encoded length is 16 + name + data + trailer",
+      imgio.bytes_len(enc), 16 + len(NAME) + len(DATA) + 8)
 check("ino at 0 is LE32", read_le32_at(enc, 0), INO)
 check("mode at 4 is LE32", read_le32_at(enc, 4), MODE)
 check("size at 8 is LE32", read_le32_at(enc, 8), SIZE)
@@ -60,15 +61,17 @@ check("decode mode", dec["mode"], MODE)
 check("decode size", dec["size"], SIZE)
 check("decode name", dec["name"], NAME)
 check("decode data", dec["data"], DATA)
-check("decode reports total length", dec["total"], 16 + len(NAME) + len(DATA))
+## +8 for the flags trailer that encode_inode_entry() now appends.
+check("decode reports total length", dec["total"], 16 + len(NAME) + len(DATA) + 8)
 
 ## Empty name and data, which is the shape of a directory inode.
-let bare = imgio.encode_inode_entry(7, 0o040755, 0, "", "")
-check("bare entry is 16 bytes", imgio.bytes_len(bare), 16)
+let bare = imgio.encode_inode_entry(7, 0o040755, 0, "", "", 0)
+## +8 for the flags trailer.
+check("bare entry is 16 + trailer bytes", imgio.bytes_len(bare), 16 + 8)
 let bare_dec = imgio.decode_inode_entry(bare, 0)
 check("bare decode ino", bare_dec["ino"], 7)
 check("bare decode name is empty", bare_dec["name"], "")
-check("bare decode total", bare_dec["total"], 16)
+check("bare decode total", bare_dec["total"], 16 + 8)
 
 ## The area writer must emit exactly the codec's bytes, so that an image
 ## written by either path is readable by the other.
@@ -112,7 +115,8 @@ check("second entry name", parsed[1]["name"], "bb")
 check("second entry data", parsed[1]["data"], "0203")
 check("third entry name", parsed[2]["name"], "ccc")
 check("packed total advances by each encoded length", off, n1 + n2 + n3)
-check("packed total is 16 + all names + all data", off, 16 * 3 + (1 + 2 + 3) + (2 + 4 + 0))
+## Three trailers, one per packed entry.
+check("packed total is 16 + all names + all data + trailers", off, 16 * 3 + (1 + 2 + 3) + (2 + 4 + 0) + 8 * 3)
 
 ## Zero padding ends the scan, as it did before the refactor.
 var padded: Bytes = imgio.bytes()

@@ -75,7 +75,7 @@ class InodeTable:
     proc key_for(self, ino: Int):
         return btree_module.BTreeKey(ino, INODE_KEY_TYPE, 0)
 
-    proc put(self, ino: Int, mode: Int, size: Int, name: String, data: String) -> Bool:
+    proc put(self, ino: Int, mode: Int, size: Int, name: String, data: String, flags: Int) -> Bool:
         ## Store (or replace) one inode's metadata.
         ##
         ## A zero-length file is still written. A previous version of the area
@@ -85,7 +85,11 @@ class InodeTable:
         ## also the update path -- writing the same ino twice does not grow the
         ## tree.
         self.ensure_writable()
-        let payload = imgio.encode_inode_entry(ino, mode, size, name, data)
+        ## flags carries the per-inode feature bits (compressed, encrypted). It is
+        ## persisted rather than kept in memory, because a file whose compressed
+        ## flag is only in RAM reads back as its *encoded* bytes after a remount --
+        ## silently corrupt, not obviously broken.
+        let payload = imgio.encode_inode_entry(ino, mode, size, name, data, flags)
         self.btree.insert(self.key_for(ino), payload)
         self.entries_written = self.entries_written + 1
         return true

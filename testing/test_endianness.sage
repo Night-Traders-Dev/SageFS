@@ -48,7 +48,7 @@ proc check_int(name: String, got: Int, want: Int):
 ## ---------------------------------------------------------------------------
 
 print("inode entry byte order:")
-let entry = imgio.encode_inode_entry(0x04030201, 0x41ED, 0, "", "")
+let entry = imgio.encode_inode_entry(0x04030201, 0x41ED, 0, "", "", 0)
 ## ino occupies the first four bytes, and 0x04030201 must appear as 01 02 03 04.
 check("entry is long enough to hold the ino", bytes_len(entry) >= 8)
 check_int("ino byte 0 is the least significant", bytes_get(entry, 0), 0x01)
