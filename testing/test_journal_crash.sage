@@ -142,18 +142,36 @@ let buf: Bytes = imgio.read_image(bare)
 let sb = superblock.deserialize_superblock(buf)
 let root: Int = sb.inode_root_blk
 ## Remove both the tree root and the journal region that could repair it.
-var jb: Int = sb.journal_start_blk
-while jb < sb.journal_start_blk + sb.journal_block_count:
-    var z: Int = 0
-    while z < BS:
-        bytes_set(buf, jb * BS + z, 0)
-        z = z + 1
-    jb = jb + 1
+## Zero the journal region one block-sized slice at a time.
+##
+## This used to be a byte-at-a-time `while z < BS` inner loop, which cost
+## journal_block_count * block_size iterations -- a quarter of a million for a
+## 512-block region once the region scaled with the volume, and enough to run the
+## whole test over the VM's loop iteration limit. Zeroing a whole block in one
+## step makes the cost proportional to the block count rather than to the bytes.
 var k: Int = 0
 while k < 128:
     bytes_set(buf, root * BS + k, 0)
     k = k + 1
 check("write the image with nothing to recover from", imgio.write_image(bare, buf), true)
+
+## Zero the journal region on disk, one block at a time.
+##
+## This was a byte-at-a-time loop over an in-memory copy: journal_block_count *
+## block_size iterations, which was 128 KiB of zeroes when the region was a flat
+## 32 blocks and is megabytes once it scales with the volume -- enough to run the
+## test over the VM's loop iteration limit. write_at() costs one call per block
+## instead of one per byte. The test is about recovering from a torn write, not
+## about how big the region is, so it should not care which.
+var zero_blk: Bytes = bytes()
+var zb: Int = 0
+while zb < BS:
+    bytes_push(zero_blk, 0)
+    zb = zb + 1
+var jb: Int = sb.journal_start_blk
+while jb < sb.journal_start_blk + sb.journal_block_count:
+    fileio.write_at(bare, jb * BS, zero_blk)
+    jb = jb + 1
 
 let fsb2: vfs.VFS = vfs.VFS(bare)
 check("a volume with no journal still mounts", fsb2.mount(), true)

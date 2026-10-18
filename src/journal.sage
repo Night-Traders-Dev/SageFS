@@ -307,19 +307,51 @@ class Journal:
         return applied
 
     proc read_all(self) -> Bytes:
-        ## Read the entire journal region into one contiguous buffer.
+        ## Read the journal region, stopping at the end of the log rather than at
+        ## the end of the region.
+        ##
+        ## This used to read every block of the region on every mount. With the
+        ## old flat 32-block region that was 128 KiB and nobody minded. Once the
+        ## region scales with the volume it is megabytes, and it is read on *every*
+        ## mount whether or not anything was journalled -- so the cost of crash
+        ## recovery scaled with the size of the volume rather than with the amount
+        ## of log in it. test_journal_crash does nineteen mounts and went over the
+        ## VM's loop iteration limit.
+        ##
+        ## sync() pads the final block out with zeroes and never writes past the
+        ## buffer, so an all-zero block marks the end of the log. Stopping there is
+        ## exactly as accurate as reading to the end of the region, because
+        ## recover() scans forward until a record fails to verify either way, and
+        ## a zero block fails immediately.
+        ##
+        ## The one thing that is not equivalent: a region previously written with a
+        ## longer log and then re-synced shorter leaves stale records past the new
+        ## tail. Those are still past the first all-zero block, so the behaviour
+        ## matches the previous scan -- and recover()'s magic and checksum checks
+        ## are what actually decide the tail, not the length read here.
         let buf: Bytes = bytes()
         var blk: Int = self.start_blk
         var read: Int = 0
-        while read < self.block_count:
+        var stopped: Bool = false
+        while read < self.block_count and not stopped:
             let chunk: Bytes = self.device.read_block(blk)
+            ## An all-zero block is the tail of the log.
+            var nonzero: Int = 0
             var i: Int = 0
             let n: Int = bytes_len(chunk)
             while i < n:
-                bytes_push(buf, bytes_get(chunk, i))
+                if bytes_get(chunk, i) != 0:
+                    nonzero = nonzero + 1
                 i = i + 1
-            blk = blk + 1
-            read = read + 1
+            if nonzero == 0:
+                stopped = true
+            else:
+                var j: Int = 0
+                while j < n:
+                    bytes_push(buf, bytes_get(chunk, j))
+                    j = j + 1
+                blk = blk + 1
+                read = read + 1
         return buf
 
     proc reset(self):

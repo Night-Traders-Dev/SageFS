@@ -293,7 +293,14 @@ let RESERVED_BLKS: Int = 16
 let INODE_ENTRY_RESERVED_BLKS: Int = 8
 
 ## Blocks reserved for the write-ahead journal (format v1.3+).
+## Floor for the journal region: 32 blocks, which is what a small volume gets.
 let JOURNAL_RESERVED_BLKS: Int = 32
+## Ceiling, so a very large volume does not spend a large share of itself on
+## crash recovery.
+let JOURNAL_MAX_BLKS: Int = 1024
+## The region is sized at total_blocks / this, so one block of journal per 128
+## blocks of volume.
+let JOURNAL_BLOCKS_PER: Int = 128
 
 # Layout computation
 # ===========================================================================
@@ -327,9 +334,25 @@ proc compute_layout(total_blocks: Int, block_size: Int, segment_size: Int) -> Di
     ## It went unnoticed because unmount() re-serialises the superblock
     ## afterwards, so a crash in between left an unreadable volume.
     ##
-    ## Sizing is a fixed number of blocks rather than a proportion: the journal
-    ## holds whole block images, so its useful size is a multiple of the block
-    ## size anyway, and a fixed region keeps the layout reproducible.
+    ## Sizing is proportional rather than fixed, with a floor and a ceiling.
+    ##
+    ## It used to be a flat 32 blocks whatever the volume size, which is the
+    ## wrong way round: the thing the journal has to hold is the inode tree, and
+    ## the tree grows with the inode count, so capacity needs to grow with the
+    ## volume. A 32-block journal is enough for a small volume and hopeless for
+    ## a large one, and the symptom is not an error -- _persist_all() catches the
+    ## overflow, writes the tree without journalling, and prints one line saying
+    ## so. The volume stays self-consistent and silently loses its crash-safety
+    ## guarantee on exactly the volumes that have the most to lose.
+    ##
+    ## One part in 128 of the volume is enough headroom for the tree at the
+    ## inode densities this filesystem reaches, while the 32-block floor keeps
+    ## small volumes unchanged and the ceiling stops a very large volume from
+    ## spending a noticeable share of itself on recovery. Reproducibility is kept
+    ## in the sense that matters: the size is a pure function of total_blocks.
+    ##
+    ## Existing volumes keep whatever journal_block_count they were formatted
+    ## with, since the field is stored; only newly formatted volumes resize.
 
     ## ------------------------------------------------------------------
     ## SIT: one bit per segment (valid/invalid) plus per-segment metadata,
@@ -390,7 +413,17 @@ proc compute_layout(total_blocks: Int, block_size: Int, segment_size: Int) -> Di
     ## Assign starting block offsets
     ## ------------------------------------------------------------------
     let journal_start: Int = RESERVED_BLKS
-    let journal_blocks: Int = JOURNAL_RESERVED_BLKS
+    ## int() is required, not incidental. `/` yields a fraction in this runtime, so
+    ## an untruncated journal_blocks is fractional in memory and whole on disk --
+    ## the same defect that made every volume's superblock checksum unverifiable
+    ## when total_segments and free_segments were divided the same way. The
+    ## checksum is computed over the in-memory value and stored beside the
+    ## truncated one, so verify_checksum() fails on a volume mkfs just wrote.
+    var journal_blocks: Int = int(total_blocks / JOURNAL_BLOCKS_PER)
+    if journal_blocks < JOURNAL_RESERVED_BLKS:
+        journal_blocks = JOURNAL_RESERVED_BLKS
+    if journal_blocks > JOURNAL_MAX_BLKS:
+        journal_blocks = JOURNAL_MAX_BLKS
     if journal_blocks > total_blocks / 2:
         journal_blocks = int(total_blocks / 2)
     let nat_start: Int = journal_start + journal_blocks
