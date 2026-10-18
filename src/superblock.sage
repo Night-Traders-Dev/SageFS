@@ -71,15 +71,14 @@ let SUPERBLOCK_HEADER_SIZE: Int = 480
 ## Reading a few more bytes is the whole fix; no field moved, so the checksum of
 ## every existing volume is unchanged.
 let SUPERBLOCK_CSUM_FIELD_END: Int = 492
-## The superblock is kept twice, at block 0 and block 1. The primary is written
-## first and the mirror immediately after, so a crash during the primary's write
-## leaves the mirror holding the last complete superblock. Neither is written in
-## place over the other: each unmount stamps both.
-let SUPERBLOCK_MIRROR_BLK: Int = 1
 
-## Byte offsets of the two superblock copies
+## Byte offset of the primary superblock. There is deliberately no matching
+## SUPERBLOCK_MIRROR_OFFSET constant: the mirror is at block 1, not at byte 4096.
+## Those coincide only when block_size is 4096, and block_size is a field any
+## volume may set to 8192, 16384 and so on, so a byte-offset constant silently
+## reads the wrong place on every non-default volume. Use SUPERBLOCK_MIRROR_BLK
+## with the volume's block size.
 let SUPERBLOCK_OFFSET: Int = 0
-let SUPERBLOCK_MIRROR_OFFSET: Int = 4096
 
 ## Byte offsets of the two checkpoint packs
 let CHECKPOINT_PACK1_OFFSET: Int = 8192
@@ -262,6 +261,29 @@ proc is_power_of_two(n: Int) -> Bool:
     if n <= 0:
         return false
     return (n & (n - 1)) == 0
+
+## Coerce a block size read off disk into something safe to use as a stride.
+##
+## Used on the recovery path, where the value may have come from a damaged copy:
+## a torn write can turn block_size into anything, and a nonsense stride means
+## reading from a wild offset. Returns DEFAULT_BLOCK_SIZE for anything outside
+## the range a formatted volume may legitimately use.
+##
+## The bounds deliberately match create_superblock()'s -- a power of two in
+## [4096, 65536]. Sanitizing more loosely than mkfs validates would be a quiet
+## way of blessing a stride that no real volume can have, which is the same
+## trust-the-garbage failure this exists to prevent.
+proc sanitize_block_size(raw: Int) -> Int:
+    if raw < 4096 or raw > 65536:
+        return DEFAULT_BLOCK_SIZE
+    if not is_power_of_two(raw):
+        return DEFAULT_BLOCK_SIZE
+    return raw
+## The superblock is kept twice, at block 0 and block 1. The primary is written
+## first and the mirror immediately after, so a crash during the primary's write
+## leaves the mirror holding the last complete superblock. Neither is written in
+## place over the other: each unmount stamps both.
+let SUPERBLOCK_MIRROR_BLK: Int = 1
 
 # ===========================================================================
 ## Number of blocks reserved before the NAT (superblocks, checkpoint packs, inode area)

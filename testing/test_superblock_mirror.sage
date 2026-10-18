@@ -108,6 +108,54 @@ zero_block(dev, superblock.SUPERBLOCK_MIRROR_BLK, 4096)
 let broken: vfs.VFS = vfs.VFS(dev)
 check("a volume with neither copy is refused", broken.mount(), false)
 
+
+## ---- the mirror is not at a fixed 4096-byte offset ----
+##
+## The mirror lives at block 1, not at byte 4096. Those coincide only when
+## block_size is 4096, and it is not fixed: mkfs accepts any power of two from
+## 4096 up, so a volume may be formatted at 8192. Reading the mirror at
+## blk * DEFAULT_BLOCK_SIZE then looks at byte 4096 -- the middle of block 0 on
+## this volume -- and reads unrelated data as damage. The regression is invisible
+## on a 4096 volume, which is exactly why the default hid it.
+let dev8k: String = "/tmp/sagefs_sb_mirror_8k.img"
+mkfs.format_device(dev8k, {"device": dev8k, "size_mb": 1024, "label": "Sb8k",
+                            "block_size": 8192, "segment_size": 512,
+                            "force": true, "check": false})
+let fs8k: vfs.VFS = vfs.VFS(dev8k)
+check("mount an 8192-byte-block volume", fs8k.mount(), true)
+write_file(fs8k, "/n.txt", "narrow blocks")
+check("unmount it", fs8k.unmount(), true)
+
+## Where block 1 actually is for this volume, from the superblock itself.
+let bs8k_raw = superblock.deserialize_superblock(
+    imgio.read_image_range(dev8k, 0, superblock.SUPERBLOCK_CSUM_FIELD_END))
+check("the volume really is 8192-byte blocks", bs8k_raw.block_size, 8192)
+let mirror8k = superblock.deserialize_superblock(
+    imgio.read_image_range(dev8k, 8192, superblock.SUPERBLOCK_CSUM_FIELD_END))
+check("the 8192 mirror verifies at byte 8192", mirror8k.verify_checksum(), true)
+check("and not at the 4096 a fixed stride would read",
+      superblock.deserialize_superblock(
+          imgio.read_image_range(dev8k, 4096, superblock.SUPERBLOCK_CSUM_FIELD_END)).magic
+      == superblock.SAGEFS_MAGIC, false)
+
+## Recovery has to derive the stride from the damaged volume's own superblock.
+zero_block(dev8k, 0, 8192)
+let healed8k: vfs.VFS = vfs.VFS(dev8k)
+check("an 8192-byte-block volume recovers from its mirror", healed8k.mount(), true)
+check("and is readable", read_all(healed8k, "/n.txt") == bytes("narrow blocks"), true)
+check("unmount", healed8k.unmount(), true)
+
+## ---- and a damaged block_size must not send the read off into the weeds ----
+## A torn primary can turn block_size into anything. The recovery stride is taken
+## from that copy, so a garbage value has to be rejected rather than multiplied
+## into a wild offset.
+for bogus in [0, -4096, 1000000, 3000, 2048]:
+    let sane: Int = superblock.sanitize_block_size(bogus)
+    check("a block_size of " + str(bogus) + " falls back to the default",
+          sane == superblock.DEFAULT_BLOCK_SIZE, true)
+check("a real block size is kept", superblock.sanitize_block_size(8192), 8192)
+check("and so is another", superblock.sanitize_block_size(65536), 65536)
+
 print("  Results: " + str(passed) + "/" + str(passed + failed) + " passed")
 if failed > 0:
     print("  SUPERBLOCK MIRROR TESTS FAILED")

@@ -377,11 +377,49 @@ class VFS:
     ## before there is a superblock to ask. The mirror sits at block 1 by
     ## definition -- that is the contract -- so its offset is the default block
     ## size regardless of what the volume eventually turns out to use.
-    proc _read_superblock_copy(self, blk: Int) -> Bytes:
-        if imgio._is_block_device(self.image_path):
-            return imgio.read_image_exact(self.image_path, superblock.SUPERBLOCK_CSUM_FIELD_END)
-        let off: Int = blk * DEFAULT_BLOCK_SIZE
-        return imgio.read_image_range(self.image_path, off, superblock.SUPERBLOCK_CSUM_FIELD_END)
+    ## Read one superblock copy at block `blk`.
+    ##
+    ## The block size has to be passed in rather than assumed, because the mirror
+    ## lives at block 1 and a volume is free to use a block size other than
+    ## DEFAULT_BLOCK_SIZE. Assuming 4096 meant the mirror was looked for at the
+    ## wrong offset on every non-default volume -- a mirror written at 8192-byte
+    ## boundaries and read at 4096-byte boundaries, which lands inside block 0 and
+    ## reads as damage. Nothing caught it because every test volume used 4096.
+    proc _read_superblock_copy(self, blk: Int, block_size: Int) -> Bytes:
+        let bs: Int = superblock.sanitize_block_size(block_size)
+        return imgio.read_image_at(self.image_path, blk * bs,
+                                   superblock.SUPERBLOCK_CSUM_FIELD_END)
+
+    ## Every block size a formatted volume may use, most likely first.
+    ##
+    ## The mirror is at block 1, so its byte offset is the block size -- but
+    ## block_size is a field *inside* the superblock, and the only copy of it
+    ## available before the mirror is read is the primary. The primary is exactly
+    ## the copy that may be the damaged one.
+    ##
+    ## Bootstrapping the stride from it therefore fails exactly when it is
+    ## needed. Zeroing the primary destroys its magic, its fields and its
+    ## block_size together, and the fallback then guesses 4096 and looks for the
+    ## mirror at byte 4096 on a volume whose mirror is at 8192 -- so the mirror,
+    ## which is sitting there intact, is never found. That is not a theoretical
+    ## path; it is the path a torn primary takes.
+    ##
+    ## The set of legal strides is bounded and small: sanitize_block_size() admits
+    ## only powers of two in [4096, 65536], which is six values. So instead of
+    ## guessing, the recovery path tries each one and accepts a copy that
+    ## verifies. A wrong guess costs a 492-byte read and a magic comparison; a
+    ## wrong *assumption* costs the volume.
+    proc _mirror_block_sizes(self, primary: Bytes) -> Array:
+        ## Ascending, all six. No attempt to order by the primary's own claim:
+        ## the scan only runs once the primary has already been ruled out, so
+        ## preferring its idea of the block size buys nothing and would reintroduce
+        ## the bootstrap this exists to avoid.
+        var candidates: Array = []
+        var bs: Int = 4096
+        while bs <= 65536:
+            candidates = candidates + [bs]
+            bs = bs * 2
+        return candidates
 
     ## Read the superblock, falling back to the mirror at block 1.
     ##
@@ -407,18 +445,36 @@ class VFS:
         ## still accepted, after both copies have been tried in the stronger
         ## order and after saying so: the volume is mountable but unverified, and
         ## its owner needs to know the integrity guarantee is not in force.
-        let primary: Bytes = self._read_superblock_copy(0)
+        let primary: Bytes = self._read_superblock_copy(0, DEFAULT_BLOCK_SIZE)
         if bytes_len(primary) >= 428:
             let sb = superblock.deserialize_superblock(primary)
             if self._superblock_ok(sb):
                 return primary
-        let mirror: Bytes = self._read_superblock_copy(superblock.SUPERBLOCK_MIRROR_BLK)
-        if bytes_len(mirror) >= 428:
+
+        ## Try each legal stride until one of them yields a copy that verifies.
+        ## The stride that works is the volume's real block size, so the winning
+        ## copy is the one the mount goes on to use -- no guess survives into the
+        ## rest of the recovery path.
+        var best_magic_only: Bytes = bytes()
+        var best_magic_only_bs: Int = DEFAULT_BLOCK_SIZE
+        for cand in self._mirror_block_sizes(primary):
+            let mirror: Bytes = self._read_superblock_copy(
+                superblock.SUPERBLOCK_MIRROR_BLK, cand)
+            if bytes_len(mirror) < 428:
+                continue
             let sb = superblock.deserialize_superblock(mirror)
             if self._superblock_ok(sb):
                 print("VFS: superblock at block 0 is unusable; mounted from the mirror at block "
                       + str(superblock.SUPERBLOCK_MIRROR_BLK) + ".")
                 return mirror
+            ## Remember the first magic-only copy, but keep looking for a
+            ## verifying one: a magic match at the wrong stride is a coincidence
+            ## in unrelated data, while the correct stride is the only one that
+            ## can produce a real superblock.
+            if bytes_len(best_magic_only) == 0 and sb.magic == superblock.SAGEFS_MAGIC:
+                best_magic_only = mirror
+                best_magic_only_bs = cand
+
         ## Neither verifies. Take whichever has the right magic, and say plainly
         ## that it was taken on trust.
         if bytes_len(primary) >= 428:
@@ -428,13 +484,11 @@ class VFS:
                       + "mounted on the magic alone. This volume predates checksummed "
                       + "superblocks, or it is damaged.")
                 return primary
-        if bytes_len(mirror) >= 428:
-            let sb = superblock.deserialize_superblock(mirror)
-            if sb.magic == superblock.SAGEFS_MAGIC:
-                print("VFS: mounted from the mirror at block "
-                      + str(superblock.SUPERBLOCK_MIRROR_BLK) + " on its magic alone; its "
-                      + "checksum does not verify.")
-                return mirror
+        if bytes_len(best_magic_only) > 0:
+            print("VFS: mounted from the mirror at block "
+                  + str(superblock.SUPERBLOCK_MIRROR_BLK) + " on its magic alone; its "
+                  + "checksum does not verify.")
+            return best_magic_only
         return primary
 
     proc _superblock_ok(self, sb) -> Bool:

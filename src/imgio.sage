@@ -116,6 +116,23 @@ proc read_image_range(path: String, offset: Int, size: Int) -> Bytes:
         return bytes()
     return fileio.slice_bytes(whole, offset, offset + size)
 
+## Read `size` bytes at `offset` from an image or a block device.
+##
+## read_image_exact() always reads offset 0, which is fine for the caller that
+## wants the whole leading superblock and wrong for anyone wanting a different
+## block: on a block device it went out and asked for offset 0 again, so a caller
+## reading the superblock mirror was handed a second copy of the primary.
+proc read_image_at(path: String, offset: Int, size: Int) -> Bytes:
+    if size <= 0 or offset < 0:
+        return bytes()
+    if not _is_block_device(path):
+        return read_image_range(path, offset, size)
+    let tmp: String = "/tmp/sagefs_bdev_at.bin"
+    let cmd: String = "/tmp/bdev_io read " + path + " " + str(offset) + " " + str(size) + " " + tmp
+    if sys.exec(cmd) != 0:
+        return bytes()
+    return io.readbytes(tmp)
+
 proc read_image_exact(path: String, size: Int) -> Bytes:
     let data = io.readbytes(path)
     if bytes_len(data) > 0:
