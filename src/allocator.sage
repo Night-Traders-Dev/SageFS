@@ -461,9 +461,23 @@ class BlockAllocator:
             ## Already free. Not an error worth failing an unlink over, but do
             ## not decrement the count twice.
             return false
+        ## Extents do not carry nids, but the NAT keeps a block -> nid index so
+        ## this one can be handed back to the nid pool. Without that, every
+        ## truncate/unlink leaked a nid and a long session could exhaust them
+        ## while the block space was still healthy.
+        var nid = -1
+        if self.nat_table != nil:
+            nid = self.nat_table.lookup_nid(physical_blk)
         self.seg_mgr.invalidate_block(segno, block_offset)
         if self.allocated_blocks > 0:
             self.allocated_blocks = self.allocated_blocks - 1
+        if nid >= 0:
+            try:
+                self.nat_table.free_nid(nid)
+            catch e:
+                ## The block is free either way; a nid left behind is a leak,
+                ## not corruption, and must not fail the file operation.
+                nid = -1
         return true
 
     # -------------------------------------------------------------------

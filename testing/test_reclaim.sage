@@ -88,9 +88,15 @@ let base: Int = used_blocks(fs)
 ## ---- truncate returns every whole block past the new end ----
 write_file(fs, "/t.bin", blocks_of(12288, 3))
 check("three blocks are live after the write", used_blocks(fs), base + 3)
+let t_blocks: Array = fs.extent._collect_extents(fs.resolve_path("/t.bin"))
+check("each data block has a nid in the NAT", fs.nat.lookup_nid(t_blocks[0].block_addr) >= 0, true)
+let nids_before: Int = fs.nat.stats()["free_nids_count"]
 check("truncate to zero", fs.truncate("/t.bin", 0), true)
 check("and they are all free again", used_blocks(fs), base)
 check("the inode still exists with size 0", fs.stat("/t.bin")["size"], 0)
+check("the nid behind a freed block went back to the pool",
+      fs.nat.lookup_nid(t_blocks[0].block_addr), -1)
+check("which grows the free-nid pool", fs.nat.stats()["free_nids_count"] > nids_before, true)
 
 ## ---- unlink returns the blocks ----
 write_file(fs, "/u.bin", blocks_of(8192, 11))

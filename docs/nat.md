@@ -43,6 +43,7 @@ The top-level manager combining the on-disk NAT with the journal and a free-nid 
 | `allocate_nid() -> Int` | Reserve a fresh node ID |
 | `free_nid(nid)` | Return a nid to the free pool |
 | `lookup(nid) -> Int` | Resolve nid → physical block address |
+| `lookup_nid(block_addr) -> Int` | Reverse lookup: block address → nid, or -1 |
 | `update(nid, block_addr)` | Repoint a nid (log-structured rewrite) |
 | `batch_update(updates)` | Apply many updates at once |
 | `get_entry(nid) -> NATEntry` | Full entry access |
@@ -61,6 +62,11 @@ The top-level manager combining the on-disk NAT with the journal and a free-nid 
 
 - **Journal + batch flush** keeps hot-path updates cheap (append to journal) while amortizing disk writes at checkpoint time.
 - The free-nid pool avoids scanning the table on every allocation.
+- `block_to_nid` is a reverse index maintained by `update()`, `flush_journal()`
+  and `free_nid()`. Extents name physical blocks rather than nids, so freeing one
+  has to recover the nid before it can go back to the pool; the index is what
+  makes that possible. Like the rest of the table it is in-memory only — a
+  remount starts empty, and file data is located through extents, not the NAT.
 
 ## Related
 

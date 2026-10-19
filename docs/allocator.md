@@ -35,6 +35,7 @@ Returned by every allocation call.
 | `allocate_node_block(temperature) -> AllocationResult` | Allocate a node block |
 | `allocate_meta_block() -> AllocationResult` | Allocate a metadata block |
 | `free_block(nid) -> Bool` | Free a block by node ID |
+| `free_physical_block(block_addr) -> Bool` | Free a block by address, returning its nid to the pool |
 | `batch_allocate(count, temperature, is_node) -> Array` | Bulk allocation |
 | `lookup_physical(nid) -> Int` | Resolve nid → physical block (via NAT) |
 | `needs_gc() -> Bool` / `needs_urgent_gc() -> Bool` | GC pressure signals |
@@ -52,6 +53,16 @@ Returned by every allocation call.
 3. If the pre-allocation cache has blocks, one is handed out immediately.
 4. Otherwise the Segment Manager allocates the next log-tail block.
 5. A NAT entry is created/updated so the logical nid resolves to the physical block.
+
+## Deallocation Flow
+
+1. The caller has either a nid (`free_block`) or a physical block address
+   (`free_physical_block`). Extents record physical addresses, so the second
+   form is what truncate, punch-hole and unlink use.
+2. The SIT bit is invalidated and the in-memory allocated count decremented.
+3. `free_physical_block` asks the NAT's reverse index for the nid and returns it
+   to the free pool. It is left in place, not leaked, so a long-lived session
+   cannot exhaust nids while block space is still healthy.
 6. An `AllocationResult` is returned.
 
 ## Related

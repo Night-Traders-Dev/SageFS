@@ -401,6 +401,16 @@ class NodeAddressTable:
         ## Number of dirty (uncommitted) entries in the main table
         self.dirty_count = 0
 
+        ## Reverse index: str(block_addr) -> nid.
+        ##
+        ## The allocator can free a block by physical address but only knows
+        ## how to return a *nid* to the pool. Without this the nid leaked on
+        ## every truncate/unlink, and a long session could exhaust the nid
+        ## space while the block space was still healthy. It is in-memory only,
+        ## like the rest of the NAT: a remounted volume rebuilds no entries,
+        ## because extents -- not the NAT -- are what locate file data.
+        self.block_to_nid = {}
+
         # Pre-register reserved nids so they are tracked in the table
         self._init_reserved_nids()
 
@@ -498,6 +508,12 @@ class NodeAddressTable:
         # If the entry was dirty before invalidation, don't double-count
         let was_dirty = entry.is_dirty
 
+        # Retire the old block's reverse mapping before the address is lost.
+        let old_addr = entry.block_addr
+        if old_addr >= 0 and dict_has(self.block_to_nid, str(old_addr)):
+            if self.block_to_nid[str(old_addr)] == nid:
+                dict_delete(self.block_to_nid, str(old_addr))
+
         # Invalidate the mapping
         entry.invalidate()
 
@@ -544,6 +560,20 @@ class NodeAddressTable:
         # Not found
         return NULL_ADDR
 
+    ## Find the nid that maps to a physical block, or -1.
+    ##
+    ## The allocator frees blocks by physical address (extents record those,
+    ## not nids), but NAT bookkeeping needs the nid to release it back to the
+    ## pool. This is that question. Only main-table mappings are indexed; the
+    ## journal mirrors them.
+    proc lookup_nid(self, block_addr: Int) -> Int:
+        if block_addr < 0:
+            return -1
+        let key = str(block_addr)
+        if dict_has(self.block_to_nid, key):
+            return self.block_to_nid[key]
+        return -1
+
     ## Update the physical mapping for a node ID.
     ##
     ## The update is first attempted in the journal (hot cache). If the
@@ -574,7 +604,12 @@ class NodeAddressTable:
         # Update the main table entry
         let entry = self.entries[key]
         let was_dirty = entry.is_dirty
+        let old_addr = entry.block_addr
+        if old_addr >= 0 and dict_has(self.block_to_nid, str(old_addr)):
+            if self.block_to_nid[str(old_addr)] == nid:
+                dict_delete(self.block_to_nid, str(old_addr))
         entry.update(block_addr)
+        self.block_to_nid[str(block_addr)] = nid
         if not was_dirty:
             self.dirty_count = self.dirty_count + 1
 
@@ -697,7 +732,12 @@ class NodeAddressTable:
                 # Only apply if journal version is newer
                 if journal_entry.version >= main_entry.version:
                     let was_dirty = main_entry.is_dirty
+                    let old_addr = main_entry.block_addr
+                    if old_addr >= 0 and dict_has(self.block_to_nid, str(old_addr)):
+                        if self.block_to_nid[str(old_addr)] == journal_entry.nid:
+                            dict_delete(self.block_to_nid, str(old_addr))
                     main_entry.block_addr = journal_entry.block_addr
+                    self.block_to_nid[str(journal_entry.block_addr)] = journal_entry.nid
                     main_entry.version = journal_entry.version
                     main_entry.is_dirty = true
                     if not was_dirty:
@@ -706,6 +746,7 @@ class NodeAddressTable:
                 # New entry from journal — create in main table
                 let new_entry = NATEntry(journal_entry.nid)
                 new_entry.block_addr = journal_entry.block_addr
+                self.block_to_nid[str(journal_entry.block_addr)] = journal_entry.nid
                 new_entry.version = journal_entry.version
                 new_entry.is_dirty = true
                 self.entries[key] = new_entry
