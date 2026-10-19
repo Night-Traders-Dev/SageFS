@@ -1239,13 +1239,25 @@ two attempts, recorded so the third does not start over:
   every save, and the read path lays results out by file offset, so a stale second
   set at the same offsets wins over the fresh one — which is how the last few
   dozen files in a directory go missing while the earlier ones come back fine.
-- What still fails, and is the real remaining work: after those fixes the listing
-  is *scrambled and partial* — the root reads back as `[., ..]` and a filled
-  subdirectory returns its entries in a jumbled order. That points at the extent
-  read path assembling a re-spilled inode's blocks, not at the spill itself.
-- Separately, `create_file` refuses at 256 entries in a spilled directory rather
-  than the ~94 the inline ceiling imposed. That cap is not the inline limit and was
-  not traced before the attempt was backed out.
+- `inode_obj.size` must be set to the spilled length. `read_inode_data()` allocates
+  its result from `size` and lays extents in at their file offsets, and `size` was
+  last written by the last *successful* `set_inline_data()` — the hex length, twice
+  the truth, frozen at whatever the directory's size was when it crossed the inline
+  boundary. `clear_inline_data()` leaves `size` alone and the block write path that
+  would correct it is not one a directory goes through.
+- With all of that fixed the round-trip is **sound**: a spilled directory's stored
+  listing reads back at exactly `size` bytes and deserializes to the right entry
+  count. So the extent path is not the problem.
+- What still fails is narrow and reproducible: creating files one at a time and
+  re-reading the listing after each, everything is correct through 199 entries, and
+  the listing then loses one entry — the one that triggered the spill. The stored
+  content is the *previous* listing, not a corrupted one, so the spill is writing
+  content that predates the entry being added. That is the next thing to find:
+  whether `DirManager.add_entry()` is dropping it, or the serialize the spill path
+  runs is reading a stale manager rather than the one `create_file` mutated.
+- The hard 256-file refusal seen in an earlier attempt turned out to be nothing to
+  do with directories at all: it was the descriptor table, `MAX_FDS` counting
+  creations rather than open files. Fixed separately.
 
 ## Block allocation did not survive a remount (fixed, and it was the real bug)
 
