@@ -222,12 +222,121 @@ proc test_multiple_stripes_independent():
         s2 = s2 + 1
     check_bool("all stripes correct after repair", ok)
 
+proc make_striped(n: Int, block_size: Int, stripes: Int) -> raid.Raid5Array:
+    var paths: Array = []
+    var i: Int = 0
+    while i < n:
+        let p: String = "/tmp/sagefs_raid_test_" + str(i) + ".img"
+        sys.exec("rm -f " + p)
+        fileio.write_at(p, 0, bytes(block_size * stripes))
+        push(paths, p)
+        i = i + 1
+    return raid.Raid5Array(paths, block_size)
+
 proc test_write_rejects_wrong_count():
     let r = make_array(3, 32)
     ## A partial stripe must not be written: it would reconstruct to garbage.
     check_bool("too few blocks refused", not r.write_stripe(0, [pattern(1, 32)]))
     check_bool("too many blocks refused",
                not r.write_stripe(0, [pattern(1, 32), pattern(2, 32), pattern(3, 32)]))
+
+proc test_scrub_clean_array():
+    let r = make_striped(3, 16, 4)
+    var s: Int = 0
+    while s < 4:
+        r.write_stripe(s, [pattern(s * 2 + 1, 16), pattern(s * 2 + 2, 16)])
+        s = s + 1
+    let res = r.scrub(false)
+    check("scrub covers all stripes", res["stripes"], 4)
+    check("clean array has no mismatches", res["mismatches"], 0)
+    check("clean array has nothing unrecoverable", res["unrecoverable"], 0)
+    check_bool("clean array reports clean", res["clean"])
+
+proc test_scrub_repairs_parity():
+    let r = make_striped(3, 16, 3)
+    var s: Int = 0
+    while s < 3:
+        r.write_stripe(s, [pattern(s * 2 + 5, 16), pattern(s * 2 + 6, 16)])
+        s = s + 1
+    let pd: Int = r.parity_device(1)
+    fileio.write_at(r.paths[pd], 16, bytes(16))
+    let found = r.scrub(false)
+    check("torn parity found", found["mismatches"], 1)
+    check("torn parity not repaired without repair flag", found["repaired"], 0)
+    check_bool("torn parity is not clean", not found["clean"])
+    let fixed = r.scrub(true)
+    check("torn parity repaired", fixed["repaired"], 1)
+    check_bool("repair leaves array clean", r.scrub(false)["clean"])
+    let got: Array = r.read_stripe(1, [])
+    check_bool("data intact after parity repair", bytes_equal(got[0], pattern(7, 16)) and bytes_equal(got[1], pattern(8, 16)))
+
+proc test_scrub_rebuilds_missing_device():
+    let r = make_striped(3, 16, 3)
+    var s: Int = 0
+    while s < 3:
+        r.write_stripe(s, [pattern(s * 2 + 9, 16), pattern(s * 2 + 10, 16)])
+        s = s + 1
+    let missing: String = "/tmp/sagefs_raid_missing.img"
+    sys.exec("rm -f " + missing)
+    r.paths[1] = missing
+    let dry = r.scrub(false)
+    check("missing device counts every stripe", dry["mismatches"], 3)
+    check("missing device is recoverable from parity", dry["unrecoverable"], 0)
+    let fixed = r.scrub(true)
+    check("missing device blocks rewritten", fixed["repaired"], 3)
+    check_bool("array clean after rebuild", r.scrub(false)["clean"])
+
+proc test_rebuild_device():
+    let r = make_striped(4, 16, 5)
+    var s: Int = 0
+    while s < 5:
+        r.write_stripe(s, [pattern(s * 3 + 1, 16), pattern(s * 3 + 2, 16), pattern(s * 3 + 3, 16)])
+        s = s + 1
+    let missing: String = "/tmp/sagefs_raid_missing.img"
+    let replacement: String = "/tmp/sagefs_raid_rebuild.img"
+    sys.exec("rm -f " + missing + " " + replacement)
+    r.paths[2] = missing
+    let res = r.rebuild_device(2, replacement)
+    check("rebuild covers all stripes", res["stripes"], 5)
+    check("rebuild wrote every stripe", res["rebuilt"], 5)
+    check("rebuild had no failures", res["failed"], 0)
+    check_bool("rebuild complete", res["complete"])
+    var ok: Bool = true
+    s = 0
+    while s < 5:
+        let got: Array = r.read_stripe(s, [])
+        if len(got) != 3:
+            ok = false
+        else:
+            if not bytes_equal(got[0], pattern(s * 3 + 1, 16)):
+                ok = false
+            if not bytes_equal(got[1], pattern(s * 3 + 2, 16)):
+                ok = false
+            if not bytes_equal(got[2], pattern(s * 3 + 3, 16)):
+                ok = false
+        s = s + 1
+    check_bool("all data readable after device rebuild", ok)
+    check_bool("array clean after rebuild", r.scrub(false)["clean"])
+
+proc test_scrub_two_failures():
+    let r = make_striped(3, 16, 2)
+    var s: Int = 0
+    while s < 2:
+        r.write_stripe(s, [pattern(s * 2 + 21, 16), pattern(s * 2 + 22, 16)])
+        s = s + 1
+    let m0: String = "/tmp/sagefs_raid_missing.img"
+    let m1: String = "/tmp/sagefs_raid_missing2.img"
+    sys.exec("rm -f " + m0 + " " + m1)
+    r.paths[0] = m0
+    r.paths[1] = m1
+    let res = r.scrub(false)
+    check("two failures per stripe are unrecoverable", res["unrecoverable"], 2)
+    check("two failures report no repairable stripe", res["mismatches"], 0)
+    check_bool("two failures are not clean", not res["clean"])
+    let rb = r.rebuild_device(0, "/tmp/sagefs_raid_rebuild2.img")
+    check_bool("rebuild refuses with a second failure", not rb["complete"])
+    check("rebuild reports the refusal", rb["failed"], 1)
+    check("rebuild wrote nothing", rb["rebuilt"], 0)
 
 proc cleanup():
     var i: Int = 0
@@ -236,6 +345,8 @@ proc cleanup():
         ## os here is the bare-metal library, which has no exists/remove.
         sys.exec("rm -f " + p)
         i = i + 1
+    sys.exec("rm -f /tmp/sagefs_raid_missing.img /tmp/sagefs_raid_missing2.img")
+    sys.exec("rm -f /tmp/sagefs_raid_rebuild.img /tmp/sagefs_raid_rebuild2.img")
 
 proc main():
     print("=== SageFS RAID Tests ===")
@@ -252,6 +363,11 @@ proc main():
     test_repair_noop_when_healthy()
     test_multiple_stripes_independent()
     test_write_rejects_wrong_count()
+    test_scrub_clean_array()
+    test_scrub_repairs_parity()
+    test_scrub_rebuilds_missing_device()
+    test_rebuild_device()
+    test_scrub_two_failures()
     cleanup()
     print("")
     print("Results: " + str(TESTS_PASSED) + "/" + str(TESTS_RUN) + " passed")

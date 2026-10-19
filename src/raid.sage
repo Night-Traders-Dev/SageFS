@@ -364,6 +364,162 @@ class Raid5Array:
             return 0
         return 1
 
+    ## stripe_count — Complete stripes covered by every usable device.
+    ##
+    ## A path that cannot be opened is a failed device, not a zero-length one,
+    ## so it does not shrink the count: the survivors still describe the array.
+    ## A replacement device that exists but is short does shrink it, because
+    ## those tail stripes cannot be written yet.
+    proc stripe_count(self) -> Int:
+        if not self.usable():
+            return 0
+        var count: Int = -1
+        var i: Int = 0
+        while i < len(self.paths):
+            let sz: Int = fileio.size_of(self.paths[i])
+            if sz >= 0:
+                let whole: Int = int(sz / self.block_size)
+                if count < 0 or whole < count:
+                    count = whole
+            i = i + 1
+        if count < 0:
+            return 0
+        return count
+
+    proc _stripe_count_excluding(self, excluded: Int) -> Int:
+        var count: Int = -1
+        var i: Int = 0
+        while i < len(self.paths):
+            if i != excluded:
+                let sz: Int = fileio.size_of(self.paths[i])
+                if sz < 0:
+                    ## The rebuild needs every survivor; a missing one is a
+                    ## second failure, not an excuse to rebuild from a subset.
+                    return 0
+                let whole: Int = int(sz / self.block_size)
+                if count < 0 or whole < count:
+                    count = whole
+            i = i + 1
+        if count < 0:
+            return 0
+        return count
+
+    ## scrub — Walk every stripe and compare the stored parity with parity
+    ## recomputed from the data blocks.
+    ##
+    ## A full-size block that is silently corrupt cannot be told apart from
+    ## correct parity over corrupt data; with no per-block checksums, `repair`
+    ## rewrites parity to match the data. That repairs torn parity (the common
+    ## case after a crash) but will "repair" parity *against* bit rot in a data
+    ## block. The result reports what it found either way.
+    ##
+    ## A short or unreadable block is a missing device. With one missing block
+    ## the stripe is reconstructed; `repair` writes it back to the device. Two
+    ## missing blocks in one stripe are unrecoverable and counted, never guessed.
+    proc scrub(self, repair: Bool = false) -> Dict:
+        var stripes: Int = 0
+        var mismatches: Int = 0
+        var repaired: Int = 0
+        var unrecoverable: Int = 0
+        if not self.usable():
+            return {"stripes": 0, "mismatches": 0, "repaired": 0,
+                    "unrecoverable": 0, "clean": false}
+        stripes = self.stripe_count()
+        var s: Int = 0
+        while s < stripes:
+            let pd: Int = self.parity_device(s)
+            var failed: Array = []
+            var data_blocks: Array = []
+            var stored_parity: Bytes = bytes()
+            var dev: Int = 0
+            while dev < self.device_count:
+                let blk: Bytes = fileio.read_at(self.paths[dev], s * self.block_size, self.block_size)
+                if bytes_len(blk) != self.block_size:
+                    push(failed, dev)
+                else:
+                    if dev == pd:
+                        stored_parity = blk
+                    else:
+                        push(data_blocks, blk)
+                dev = dev + 1
+            if len(failed) > 1:
+                unrecoverable = unrecoverable + 1
+            else:
+                if len(failed) == 1:
+                    mismatches = mismatches + 1
+                    if repair:
+                        let rec: Bytes = self.reconstruct(s, failed)
+                        if bytes_len(rec) == self.block_size and fileio.write_at(self.paths[failed[0]], s * self.block_size, rec) >= 0:
+                            repaired = repaired + 1
+                        else:
+                            unrecoverable = unrecoverable + 1
+                else:
+                    let want: Bytes = parity_bytes(data_blocks)
+                    if not bytes_equal(want, stored_parity):
+                        mismatches = mismatches + 1
+                        if repair:
+                            if fileio.write_at(self.paths[pd], s * self.block_size, want) >= 0:
+                                repaired = repaired + 1
+                            else:
+                                unrecoverable = unrecoverable + 1
+            s = s + 1
+        return {
+            "stripes": stripes,
+            "mismatches": mismatches,
+            "repaired": repaired,
+            "unrecoverable": unrecoverable,
+            "clean": mismatches == 0 and unrecoverable == 0
+        }
+
+    ## rebuild_device — Reconstruct one device from the others, stripe by
+    ## stripe, and write it to `replacement_path`.
+    ##
+    ## This is the whole-device form of repair_on_read. It refuses to start if
+    ## any *other* device is missing or short, because reconstruction from a
+    ## subset would produce plausible-looking garbage; `failed` then counts the
+    ## stripes it refused rather than the data it wrote.
+    proc rebuild_device(self, device: Int, replacement_path: String = "") -> Dict:
+        var stripes: Int = 0
+        var rebuilt: Int = 0
+        var failed: Int = 0
+        if not self.usable():
+            return {"stripes": 0, "rebuilt": 0, "failed": 1, "complete": false}
+        if device < 0 or device >= self.device_count:
+            return {"stripes": 0, "rebuilt": 0, "failed": 1, "complete": false}
+        if replacement_path != "":
+            self.paths[device] = replacement_path
+        stripes = self._stripe_count_excluding(device)
+        if stripes == 0:
+            return {"stripes": 0, "rebuilt": 0, "failed": 1, "complete": false}
+        var s: Int = 0
+        while s < stripes:
+            var survivors_ok: Bool = true
+            var dev: Int = 0
+            while dev < self.device_count:
+                if dev != device:
+                    let blk: Bytes = fileio.read_at(self.paths[dev], s * self.block_size, self.block_size)
+                    if bytes_len(blk) != self.block_size:
+                        survivors_ok = false
+                dev = dev + 1
+            if not survivors_ok:
+                failed = failed + 1
+            else:
+                let rec: Bytes = self.reconstruct(s, [device])
+                if bytes_len(rec) != self.block_size:
+                    failed = failed + 1
+                else:
+                    if fileio.write_at(self.paths[device], s * self.block_size, rec) >= 0:
+                        rebuilt = rebuilt + 1
+                    else:
+                        failed = failed + 1
+            s = s + 1
+        return {
+            "stripes": stripes,
+            "rebuilt": rebuilt,
+            "failed": failed,
+            "complete": rebuilt == stripes and failed == 0
+        }
+
     ## get_info — Report the mapping this array would use.
     proc get_info(self) -> Dict:
         return {

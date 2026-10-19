@@ -39,7 +39,7 @@ Status markers used below:
 | ⚠️ | implemented, but not currently called by any I/O path |
 | ❌ | stubbed, simulated, or not implemented |
 
-**Tests: 52/52 files, 1743 assertions, all passing** under the bytecode VM
+**Tests: 52/52 files, 1774 assertions, all passing** under the bytecode VM
 (`./sagemake test`). A test file that asserts nothing is reported as a failure
 rather than passing silently. The C backend compiles all 33 modules, but the assertion
 suite is run on the bytecode VM only, so a native regression would not be caught
@@ -163,6 +163,16 @@ the module loop in `Known issues` lists the command.
   are **refused** rather than answered with zeros. Parity is per byte — the existing
   `compute_parity()` folds block *numbers*, which simulates the mapping but cannot
   rebuild anything.
+- ✅ **Scrub and rebuild** — `Raid5Array.scrub(repair)` walks every complete stripe,
+  recomputes parity from the data blocks and compares. A short/missing block is
+  reconstructed from the survivors; `repair` writes it back. Two missing blocks in
+  one stripe are counted as unrecoverable, never guessed. With no per-block
+  checksums a full-size data block that is silently corrupt is indistinguishable
+  from correct parity over corrupt data, so repairing a parity *mismatch* rewrites
+  parity to match the data (torn-parity repair), which the comment and docs state.
+  `rebuild_device(dev, replacement)` is the whole-device form: it refuses to start
+  if any other device is missing or short, reconstructs stripe by stripe, and
+  reports `{stripes, rebuilt, failed, complete}`.
 
 ### 📸 Snapshots & Subvolumes
 - ✅ **CoW B+ tree** — real copy-on-write with generation counters, sibling
@@ -235,16 +245,18 @@ the module loop in `Known issues` lists the command.
   data in the clear. That is the remaining integration gap, not the cipher.
 
 ### 🔗 Multi-Device
-- ⚠️ **RAID address mapping** — `raid.sage` computes striping geometry and parity
-  for levels 0/1/5/6/10, but has no `read`, `write`, `add_device`, `scrub` or
-  `rebuild`. It is arithmetic with no I/O behind it.
-- ❌ **Online device management, scrub & balance** — not implemented.
-  `balance_cli.sage` now says so: it reports stripe geometry computed from a
-  device count on the command line and states plainly that no device was opened
-  and no data moved. It used to print "Rebalancing across N devices..." followed
-  by "Balance completed successfully" — a progress line and a success message for
-  work that never ran. `Raid5Array` can read, write and reconstruct stripes, but
-  nothing drives it to relocate any.
+- ✅ **RAID5 I/O** — `RaidEngine` computes striping geometry and parity placement
+  for levels 0/1/5/6/10. `Raid5Array` puts real I/O behind level 5 only: write,
+  read, reconstruct, repair-on-read, whole-array scrub and whole-device rebuild,
+  over device paths or image files. Levels 0/1/6/10 remain mapping arithmetic with
+  no data path, and RAID5 has no write hole protection or bitmap resync.
+- ❌ **Online device management & balance** — add/remove/reshape/resync are not
+  implemented, and nothing drives a background scrub (calling `scrub()` manually
+  is the only way). `balance_cli.sage` says so: it reports stripe geometry computed
+  from a device count on the command line and states plainly that no device was
+  opened and no data moved. It used to print "Rebalancing across N devices..."
+  followed by "Balance completed successfully" — a progress line and a success
+  message for work that never ran.
 
 ---
 
@@ -276,7 +288,7 @@ SageFS integrates Python-like readable and C-like performant SageLang to deliver
     against this implementation
   - No lock-free hot paths, no io_uring
 
-- **Development**: 52 test files, 1743 assertions, 9 CLI tools
+- **Development**: 52 test files, 1774 assertions, 9 CLI tools
 
 The binary image format uses little-endian encoding with 4 KiB blocks and 512
 blocks per segment. The B+ tree is the exception: its node magic and its keys
@@ -384,7 +396,7 @@ What is missing is a working session setup.
 ### Run Tests
 
 ```bash
-# Full test suite — 52 files, 1743 assertions
+# Full test suite — 52 files, 1774 assertions
 ./sagemake test
 
 # A single file
@@ -958,7 +970,7 @@ entry points:
 | Command | What it does |
 | --- | --- |
 | `./sagemake build` | compiles the tools into `build/` |
-| `./sagemake test` | runs all 52 test files, 1743 assertions |
+| `./sagemake test` | runs all 52 test files, 1774 assertions |
 | `build/mkfs.sagefs <image> [--size MB] [--label NAME] [--block-size N] [--segment-size N] [--force]` | format an image |
 | `build/mkfs.sagefs --check <image>` | verify the magic number |
 | `sage --runtime bytecode -I src src/mount.sage <image> <mountpoint>` | mount via FUSE |
