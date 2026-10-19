@@ -276,7 +276,7 @@ SageFS integrates Python-like readable and C-like performant SageLang to deliver
     against this implementation
   - No lock-free hot paths, no io_uring
 
-- **Development**: 49 test files, 1602 assertions, 1602 assertions, 9 CLI tools
+- **Development**: 49 test files, 1602 assertions, 9 CLI tools
 
 The binary image format uses little-endian encoding with 4 KiB blocks and 512
 blocks per segment. The B+ tree is the exception: its node magic and its keys
@@ -384,7 +384,7 @@ What is missing is a working session setup.
 ### Run Tests
 
 ```bash
-# Full test suite — 43 files, 1370 assertions
+# Full test suite — 49 files, 1602 assertions
 ./sagemake test
 
 # A single file
