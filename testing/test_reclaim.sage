@@ -246,6 +246,53 @@ check("as does the file whose segment was reclaimed last",
       checksum.sha256(read_back(fgc2, "/gc_b.bin")), b_hash)
 check("unmount", fgc2.unmount(), true)
 
+## ---- an allocation failure runs GC instead of failing the write ----
+##
+## Exhaustion on a log-structured volume is not the same as having no space:
+## segments with dead blocks can be reclaimed. Fill every segment through the
+## segment manager (no disk writes needed), leave one dead block behind, then ask
+## the allocator for a block. It must collect that segment and retry rather than
+## hand the write an error.
+let ex_dev: String = "/tmp/sagefs_reclaim_exhaust.img"
+mkfs.format_device(ex_dev, {"device": ex_dev, "size_mb": 64, "label": "Exhaust",
+                            "block_size": 4096, "segment_size": 128,
+                            "force": true, "check": false})
+let fex: vfs.VFS = vfs.VFS(ex_dev)
+check("exhaustion image mounts", fex.mount(), true)
+let keep_data: Bytes = blocks_of(8192, 211)
+let keep_ino: Int = write_file(fex, "/keep.bin", keep_data)
+let keep_hash: String = checksum.sha256(keep_data)
+
+## Fill every remaining free block, rotating through segments as they fill.
+var filled: Int = 0
+while fex.segment.allocate_block("data_warm") != nil:
+    filled = filled + 1
+check("the volume is full", len(fex.segment.free_segments), 0)
+
+## The current segment is full and contains only fill blocks. Make a block dead
+## in a *different* full segment: doing it in the current one would simply hand
+## the next allocation that free block, with no reason to collect anything.
+let full_seg: Int = fex.segment.current_segments["data_warm"]
+let dead_seg: Int = full_seg - 1
+let keep_seg: Int = fex.segment.get_block_location(
+    fex.extent._collect_extents(keep_ino)[0].block_addr)["segno"]
+check("the segment chosen to collect is not the file's", dead_seg == keep_seg, false)
+check("the full segment has no free blocks",
+      fex.segment.get_entry(dead_seg).valid_blocks,
+      fex.segment.blocks_per_segment)
+fex.segment.invalidate_block(dead_seg, 0)
+check("and now has exactly one", fex.segment.get_entry(dead_seg).valid_blocks,
+      fex.segment.blocks_per_segment - 1)
+
+let alloc: Dict = fex._alloc_block_addr("warm")
+check("the write gets a block", alloc != nil, true)
+check("foreground GC ran once", fex.gc.foreground_runs, 1)
+check("and freed the dead segment", fex.gc.segments_freed, 1)
+check("the file that was already there is intact",
+      checksum.sha256(read_back(fex, "/keep.bin")), keep_hash)
+check("unmount", fex.unmount(), true)
+
+
 print("  Results: " + str(passed) + "/" + str(passed + failed) + " passed")
 if failed > 0:
     print("  RECLAIM TESTS FAILED")

@@ -39,7 +39,7 @@ Status markers used below:
 | ⚠️ | implemented, but not currently called by any I/O path |
 | ❌ | stubbed, simulated, or not implemented |
 
-**Tests: 52/52 files, 1701 assertions, all passing** under the bytecode VM
+**Tests: 52/52 files, 1711 assertions, all passing** under the bytecode VM
 (`./sagemake test`). A test file that asserts nothing is reported as a failure
 rather than passing silently. The C backend compiles all 33 modules, but the assertion
 suite is run on the bytecode VM only, so a native regression would not be caught
@@ -276,7 +276,7 @@ SageFS integrates Python-like readable and C-like performant SageLang to deliver
     against this implementation
   - No lock-free hot paths, no io_uring
 
-- **Development**: 52 test files, 1701 assertions, 9 CLI tools
+- **Development**: 52 test files, 1711 assertions, 9 CLI tools
 
 The binary image format uses little-endian encoding with 4 KiB blocks and 512
 blocks per segment. The B+ tree is the exception: its node magic and its keys
@@ -384,7 +384,7 @@ What is missing is a working session setup.
 ### Run Tests
 
 ```bash
-# Full test suite — 52 files, 1701 assertions
+# Full test suite — 52 files, 1711 assertions
 ./sagemake test
 
 # A single file
@@ -624,8 +624,10 @@ reference count to the new address, and rewrites the extents -- splitting runs
 that are no longer physically contiguous. A valid block with no owner is a
 stale bit or an unclaimed preallocation and is released. Node segments are
 still refused: their B+-tree nodes are addressed by physical pointer from the
-parent, so moving one means rewriting the path to it. `testing/test_reclaim.sage`
-covers relocation of ordinary and dedup-shared files across a remount.
+parent, so moving one means rewriting the path to it. Allocation failure now runs foreground GC once and retries, because running
+out of free segments on a log-structured volume is not the same as running out
+of space. `testing/test_reclaim.sage` covers relocation of ordinary and
+dedup-shared files across a remount, and the exhaustion path that triggers it.
 
 While building that test, the geometry it depends on turned out to be wrong.
 `SegmentManager` always used 512 blocks per segment, while mount derived the
@@ -927,7 +929,7 @@ entry points:
 | Command | What it does |
 | --- | --- |
 | `./sagemake build` | compiles the tools into `build/` |
-| `./sagemake test` | runs all 52 test files, 1701 assertions |
+| `./sagemake test` | runs all 52 test files, 1711 assertions |
 | `build/mkfs.sagefs <image> [--size MB] [--label NAME] [--block-size N] [--segment-size N] [--force]` | format an image |
 | `build/mkfs.sagefs --check <image>` | verify the magic number |
 | `sage --runtime bytecode -I src src/mount.sage <image> <mountpoint>` | mount via FUSE |

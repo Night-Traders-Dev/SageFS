@@ -106,6 +106,9 @@ class VFS:
         self.extent = extent_tree
         self.dir = dir_mgr
         self.aio = aio_eng
+        ## Set while foreground GC runs from an allocation failure, so the
+        ## retry cannot start a second collection.
+        self._gc_retrying = false
         self.cache = cache_mgr
         self.journal = journal_eng
         ## Set while a metadata transaction is open, so write_block() stages.
@@ -354,7 +357,18 @@ class VFS:
         r.record(blk_addr, self.sb.checksum_algo)
 
     proc _alloc_block_addr(self, temperature: String) -> Dict:
-        let result = self.allocator.allocate_data_block(temperature)
+        var result = self.allocator.allocate_data_block(temperature)
+        ## Out of space on a log-structured volume is not necessarily out of
+        ## space: segments with dead blocks can be reclaimed. Foreground GC runs
+        ## here, where the failure happened, and the allocation is retried once.
+        ## The collector allocates through the allocator directly, not through
+        ## this method, so it cannot re-enter; the flag is a second guard.
+        if not result.is_success() and self.gc != nil and not self._gc_retrying:
+            self._gc_retrying = true
+            let reclaimed: Bool = self.gc.run_foreground()
+            self._gc_retrying = false
+            if reclaimed:
+                result = self.allocator.allocate_data_block(temperature)
         if not result.is_success():
             return nil
         let info = {}
