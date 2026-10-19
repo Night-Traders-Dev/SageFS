@@ -1219,6 +1219,34 @@ inode table just got, and independent for the same reason. That is the next piec
 of work; it is the last thing standing between this and a filesystem whose
 metadata does not stop scaling at a fixed size.
 
+Spilling a directory to blocks does not work yet, and these are the findings from
+two attempts, recorded so the third does not start over:
+
+- A directory outgrows its inode the same way a file does, and
+  `_migrate_inline_to_blocks()` already exists for it. The extent read path
+  (`read_inode_data`) handles both storage classes, so the mechanism is there.
+- That function **hex-decodes** the inline payload before writing it to blocks.
+  Handing it the raw hex string instead stores hex text, and the extent path
+  returns block bytes undecoded — so `DirManager.deserialize()` parses hex and the
+  directory reads back empty after a remount. This is the whole of the first
+  attempt's failure.
+- It cannot take the payload off the inode, either. A directory reaches it only
+  after `set_inline_data()` has *refused* the new listing and left the previous one
+  in place, so migrating what is on the inode spills the old listing and discards
+  the one just computed. The new payload has to be passed in.
+- Extents do survive a remount for a spilled directory, so that half is sound.
+- Extents must be deleted before re-spilling. A growing directory re-spills on
+  every save, and the read path lays results out by file offset, so a stale second
+  set at the same offsets wins over the fresh one — which is how the last few
+  dozen files in a directory go missing while the earlier ones come back fine.
+- What still fails, and is the real remaining work: after those fixes the listing
+  is *scrambled and partial* — the root reads back as `[., ..]` and a filled
+  subdirectory returns its entries in a jumbled order. That points at the extent
+  read path assembling a re-spilled inode's blocks, not at the spill itself.
+- Separately, `create_file` refuses at 256 entries in a spilled directory rather
+  than the ~94 the inline ceiling imposed. That cap is not the inline limit and was
+  not traced before the attempt was backed out.
+
 ## Block allocation did not survive a remount (fixed, and it was the real bug)
 
 The NAT was not persisted, so on mount the segment manager came up with no record
