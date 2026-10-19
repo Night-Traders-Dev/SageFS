@@ -449,16 +449,27 @@ proc test_directory_inline_ceiling():
               fs2.stat(accepted[len(accepted) - 1])["size"],
               len(bytes("content number " + str(len(accepted) - 1))))
     print("  (" + str(len(accepted)) + " files accepted, " + str(refused) +
-          " refused at the inline ceiling, 0 lost -- lifting the ceiling needs a directory index)")
+          " refused at the entry ceiling, 0 lost)")
     check("unmount", fs2.unmount(), true)
 
-    ## And a directory that still has room keeps working normally.
+    ## The root is now full, so it correctly refuses more entries. That is the new
+    ## ceiling: a directory that spilled holds MAX_INLINE_DENTRIES (200) rather
+    ## than the ~94 its inode could hold inline, and at the cap it says no instead
+    ## of accepting a name it cannot record.
     let fs3 = vfs.VFS(dev)
     check("mount again", fs3.mount(), true)
-    check("mkdir still works", fs3.mkdir("/sub"), true)
-    check("a file in a fresh directory works", fs3.open("/sub/x.txt", vfs.O_CREAT | vfs.O_RDWR) >= 0, true)
-    check("unmount", fs3.unmount(), true)
-    let fs4 = vfs.VFS(dev)
+    check("a full root refuses a new directory", fs3.mkdir("/sub"), false)
+    check("and refuses a new file too", fs3.create_file("/over.txt") < 0, true)
+    ## And a directory with room still works normally -- checked on a volume whose
+    ## root is not full, so this is about mkdir itself rather than about the cap.
+    let roomy: String = "/tmp/sagefs_inodetable_roomy.img"
+    check("format a second image", format_image(roomy, "Roomy", true), true)
+    let fs3b = vfs.VFS(roomy)
+    check("mount it", fs3b.mount(), true)
+    check("mkdir still works", fs3b.mkdir("/sub"), true)
+    check("a file in a fresh directory works", fs3b.open("/sub/x.txt", vfs.O_CREAT | vfs.O_RDWR) >= 0, true)
+    check("unmount", fs3b.unmount(), true)
+    let fs4 = vfs.VFS(roomy)
     check("remount", fs4.mount(), true)
     check("the fresh directory survived", fs4.stat("/sub/x.txt") != nil, true)
     check("unmount", fs4.unmount(), true)

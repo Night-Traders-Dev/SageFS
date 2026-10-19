@@ -795,21 +795,29 @@ class VFS:
                     ## changed, and with the whole table dirty it wrote the whole
                     ## table -- exactly what the fixed area always did. The area
                     ## path gets its dirty set separately, via mark_all_dirty().
-                    target.set_inline_data(l_data)
-                    target.size = l_size
-                    ## Restore the feature bits, not just the payload. A file whose
-                    ## on-disk entry is compressed must come back marked compressed,
-                    ## or the read path hands the caller its encoded bytes.
+                    ## Load the payload and the feature bits from disk together.
                     ##
-                    ## OR rather than assign: set_inline_data() has just set the
-                    ## inline-data bit, and assigning l_flags over the whole word
-                    ## wiped it. mkfs writes README.txt with flags 0, so on every
-                    ## mount its inode lost the inline bit, is_inline() went false,
-                    ## and the read path fell through to the extent table -- which
-                    ## has nothing for an inline file -- so the file read back as
-                    ## zero bytes. Assignment is right for the bits that come off
-                    ## disk and wrong for the ones the loader itself just set.
-                    target.flags = target.flags | l_flags
+                    ## Not with set_inline_data(): that sets the inline-data bit
+                    ## unconditionally and assigns size = len(data), which is the
+                    ## hex length -- twice the truth. A spilled directory has an
+                    ## *empty* payload, and calling set_inline_data("") on it marked
+                    ## the inode inline, so is_inline() was true, read_inode_data
+                    ## took the inline branch, returned nothing, and never consulted
+                    ## the extents that were sitting there intact. The listing came
+                    ## back as just "." and ".." after a remount.
+                    ##
+                    ## So the disk flags are authoritative and the inline bit is
+                    ## derived from whether a payload is actually present -- which
+                    ## is exactly the invariant the writer maintains, so the two
+                    ## agree. Any other bit (compressed, encrypted, dentry) comes
+                    ## straight off disk.
+                    target.inline_data = l_data
+                    target.flags = l_flags
+                    if len(l_data) > 0:
+                        target.set_flag(inode_module.INODE_FLAG_INLINE_DATA)
+                    else:
+                        target.clear_flag(inode_module.INODE_FLAG_INLINE_DATA)
+                    target.size = l_size
             i = i + 1
 
         i = 0
@@ -828,8 +836,17 @@ class VFS:
             i = i + 1
 
         let root_inode = self.inode.get_inode(ROOT_INO)
-        if root_inode != nil and len(root_inode.get_inline_data()) > 0:
-            let loaded_dir = self._decode_dir_data(root_inode.get_inline_data())
+        ## Not gated on inline data.
+        ##
+        ## _get_dir() answers the root from the cached self.dir, so this is what
+        ## populates it after a mount. The old gate skipped any root whose listing
+        ## was not inline -- which is every root that spilled -- leaving self.dir
+        ## at its default of "." and "..". The root then listed two entries and
+        ## every subsequent create went into a manager that was never the one on
+        ## disk. The stored listing was intact and read_inode_data() returned it
+        ## correctly; nothing here ever asked.
+        if root_inode != nil:
+            let loaded_dir = self._decode_dir_data(root_inode.ino)
             let dir_entries = loaded_dir.read_dir()
             for de in dir_entries:
                 if self.dir.lookup(de.name) == -1:
@@ -893,11 +910,15 @@ class VFS:
         if (mode & S_IFMT_VAL) == S_IFDIR_VAL:
             stub.nlink = 2
             stub.set_flag(inode_module.INODE_FLAG_INLINE_DENTRY)
+        ## Same reasoning as the non-stub path: assign the payload and the flags
+        ## together, and derive the inline bit from whether a payload is present,
+        ## rather than letting set_inline_data() set it for an empty payload.
+        stub.inline_data = inline_data
+        stub.flags = flags
         if len(inline_data) > 0:
-            stub.set_inline_data(inline_data)
-        ## OR for the same reason as the non-stub path: set_inline_data() above sets
-        ## the inline bit, and a plain assignment would clear it again.
-        stub.flags = stub.flags | flags
+            stub.set_flag(inode_module.INODE_FLAG_INLINE_DATA)
+        else:
+            stub.clear_flag(inode_module.INODE_FLAG_INLINE_DATA)
         ## Size must be restored whether or not there is inline data. A
         ## block-mapped file has an empty inline payload and a non-zero size, so
         ## gating this on the payload left every such file reporting size 0
@@ -1194,13 +1215,17 @@ class VFS:
             i = i + 2
         return result
 
-    proc _decode_dir_data(self, inline_data: String) -> Any:
+    proc _decode_dir_data(self, ino: Int) -> Any:
         ## Decoding now lives in DirManager.deserialize(), next to the format
         ## definition, rather than being inlined here. This loop also used to
         ## guard with `off + 8 <= bytes_len` against a 7-byte header, so it
         ## silently dropped a final zero-name entry instead of reporting damage.
+        ## Through read_inode_data(), which knows both storage classes. Reading
+        ## get_inline_data() directly worked only while every directory fitted in
+        ## its inode; once one spilled, its listing came back empty and the whole
+        ## directory appeared to vanish.
         let dir_mgr = dir_module.DirManager()
-        dir_mgr.deserialize(self._hex_to_bytes(inline_data))
+        dir_mgr.deserialize(self.read_inode_data(ino))
         return dir_mgr
 
     proc _get_dir(self, ino: Int) -> Any:
@@ -1211,8 +1236,7 @@ class VFS:
             return nil
         if not inode_obj.is_dir():
             return nil
-        let inline_data = inode_obj.get_inline_data()
-        return self._decode_dir_data(inline_data)
+        return self._decode_dir_data(inode_obj.ino)
 
     proc _dir_has_room(self, parent_ino: Int, name: String) -> Bool:
         ## Whether one more entry of this size can still be recorded in a directory.
@@ -1234,7 +1258,18 @@ class VFS:
         ## 4 bytes of ino, 2 of name length, 1 of file type, then the name.
         let need = 2 + len(entries) * (7 + len(name)) + 2
         let hex_len = 2 * need
-        return hex_len <= inode_module.INLINE_DATA_MAX
+        if hex_len <= inode_module.INLINE_DATA_MAX:
+            return true
+        ## Spilling: the listing lives in blocks, so the entry has to land inside
+        ## the final one. Refuse rather than silently truncate.
+        let bs = self._init_block_size()
+        var existing: Int = 0
+        if self.extent != nil:
+            let existing_extents: Array = self.extent._collect_extents(parent_ino)
+            if len(existing_extents) > 0:
+                existing = existing_extents[len(existing_extents) - 1].end_offset()
+        let grown: Int = existing + need + 2
+        return grown <= ((grown + bs - 1) / bs) * bs
 
     proc _save_dir(self, ino: Int, dir_mgr: Any):
         let inode_obj = self.inode.get_inode(ino)
@@ -1270,13 +1305,28 @@ class VFS:
         ## characters, so 3400 / 36 puts the ceiling at 94 entries in one
         ## directory. Anything past that was accepted, handed a file descriptor,
         ## and then lost on unmount with no error anywhere.
+        ## A directory that outgrew its inode spills to blocks, the way a file does.
+        ## A directory is content that happens to be interpreted as a listing, and
+        ## read_inode_data() already knows both storage classes.
+        ##
+        ## Before this the listing was dropped: the inodes were still written to
+        ## the table, so the files existed and were unreachable by name. That is
+        ## what capped a directory at about 94 entries, and it is why a directory
+        ## needed its own index to stop scaling at a fixed size.
+        var spilled: Bool = false
         if not inode_obj.set_inline_data(hex_data):
+            self._invalidate_content(ino)
+            spilled = self._migrate_inline_to_blocks(ino, inode_obj, self._hex_to_bytes(hex_data))
             if not self.dir_overflow_reported:
                 self.dir_overflow_reported = true
-                print("SageFS: directory for inode " + str(ino) + " no longer fits inline (" +
-                      str(len(hex_data)) + " > " + str(inode_module.INLINE_DATA_MAX) +
-                      " chars of hex). Its entries are NOT being saved, and files created in it " +
-                      "will not survive a remount. Directory entries need their own index.")
+                if spilled:
+                    print("SageFS: directory for inode " + str(ino) + " outgrew its inode (" +
+                          str(len(hex_data)) + " > " + str(inode_module.INLINE_DATA_MAX) +
+                          " chars of hex) and now spills to blocks.")
+                else:
+                    print("SageFS: directory for inode " + str(ino) + " could not be spilled to " +
+                          "blocks. Its entries are NOT being saved, and files created in it will " +
+                          "not survive a remount.")
         self.inode.update_inode(ino)
         ## No direct write to the image here.
         ##
@@ -1464,10 +1514,35 @@ class VFS:
     ## verified. A failure part-way leaves the blocks already written with their
     ## extents recorded, so the file stays self-consistent and shorter than
     ## intended rather than corrupt; the caller turns it into -1.
-    proc _migrate_inline_to_blocks(self, ino: Int, inode_obj) -> Bool:
-        let content: Bytes = self._hex_to_bytes(inode_obj.get_inline_data())
+    proc _migrate_inline_to_blocks(self, ino: Int, inode_obj, content: Bytes) -> Bool:
+        ## Move an inode's inline payload into blocks. `content` is the payload
+        ## already hex-decoded -- the same bytes the inline path returns from
+        ## read_inode_data(), so both storage classes agree on what a stored
+        ## payload means. Blocks hold raw bytes and the extent read path returns
+        ## them undecoded, so storing the hex string itself makes callers parse
+        ## hex and the directory comes back empty after a remount.
+        ##
+        ## The payload cannot be taken off the inode either. A directory reaches
+        ## this only after set_inline_data() has *refused* the new listing and
+        ## left the previous one in place, so migrating what is on the inode would
+        ## spill the old listing and discard the one just computed.
         inode_obj.clear_inline_data()
         self._invalidate_content(ino)
+        ## Size must be what the blocks now hold. read_inode_data() allocates its
+        ## result from inode_obj.size and lays extents in at their file offsets,
+        ## and size was last written by the last *successful* set_inline_data() --
+        ## the hex length, twice the truth, frozen at whatever the directory's size
+        ## was when it crossed the inline boundary. clear_inline_data() leaves size
+        ## alone, and the block write path that would correct it is not one a
+        ## directory goes through.
+        inode_obj.size = bytes_len(content)
+        ## Drop stale extents: this rewrites the inode's whole content from offset
+        ## 0, so what it held before is stale. A directory that spills and keeps
+        ## growing re-spills on every save, and without this it accumulated a
+        ## second set at the same offsets, which wins because the read path lays
+        ## results out by file offset. A no-op for a file, which has none yet.
+        if self.extent != nil:
+            self.extent._delete_extents(ino)
         let total: Int = bytes_len(content)
         if total <= 0:
             return true
@@ -1581,7 +1656,8 @@ class VFS:
             self._invalidate_content(f.ino)
         else:
             if inode_obj.is_inline() and not has_extents:
-                if not self._migrate_inline_to_blocks(f.ino, inode_obj):
+                if not self._migrate_inline_to_blocks(
+                        f.ino, inode_obj, self._hex_to_bytes(inode_obj.get_inline_data())):
                     return -1
             ## Spread the write across as many blocks as it needs.
             ##

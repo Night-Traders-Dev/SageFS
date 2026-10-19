@@ -39,7 +39,7 @@ Status markers used below:
 | ⚠️ | implemented, but not currently called by any I/O path |
 | ❌ | stubbed, simulated, or not implemented |
 
-**Tests: 50/50 files, 1612 assertions, all passing** under the bytecode VM
+**Tests: 51/51 files, 1623 assertions, all passing** under the bytecode VM
 (`./sagemake test`). A test file that asserts nothing is reported as a failure
 rather than passing silently. The C backend compiles all 33 modules, but the assertion
 suite is run on the bytecode VM only, so a native regression would not be caught
@@ -276,7 +276,7 @@ SageFS integrates Python-like readable and C-like performant SageLang to deliver
     against this implementation
   - No lock-free hot paths, no io_uring
 
-- **Development**: 50 test files, 1612 assertions, 9 CLI tools
+- **Development**: 51 test files, 1623 assertions, 9 CLI tools
 
 The binary image format uses little-endian encoding with 4 KiB blocks and 512
 blocks per segment. The B+ tree is the exception: its node magic and its keys
@@ -384,7 +384,7 @@ What is missing is a working session setup.
 ### Run Tests
 
 ```bash
-# Full test suite — 50 files, 1612 assertions
+# Full test suite — 51 files, 1623 assertions
 ./sagemake test
 
 # A single file
@@ -877,7 +877,7 @@ entry points:
 | Command | What it does |
 | --- | --- |
 | `./sagemake build` | compiles the tools into `build/` |
-| `./sagemake test` | runs all 50 test files, 1602 assertions |
+| `./sagemake test` | runs all 51 test files, 1602 assertions |
 | `build/mkfs.sagefs <image> [--size MB] [--label NAME] [--block-size N] [--segment-size N] [--force]` | format an image |
 | `build/mkfs.sagefs --check <image>` | verify the magic number |
 | `sage --runtime bytecode -I src src/mount.sage <image> <mountpoint>` | mount via FUSE |
@@ -1213,6 +1213,39 @@ The property now guaranteed is the one that matters: **nothing the filesystem
 accepts is ever lost.** Measured, 400 create attempts in one directory give
 **100 accepted, 300 refused, 0 lost**, contents intact after a remount. The
 ceiling is real; it is no longer a lie.
+
+**The ceiling has since been lifted**, and the directory spills to blocks when it
+outgrows its inode. `MAX_INLINE_DENTRIES` (200 entries) is the new limit, roughly
+double the old inline one, and it is enforced by refusing — `create_file()` and
+`mkdir()` now honour `add_entry()`'s return value rather than ignoring it, so a
+full directory says no instead of accepting a name it cannot record.
+
+Getting there took three attempts, and every one of the failures was silent until a
+remount. Recorded because each looks like the feature works right up to the point
+where it does not:
+
+- The spill handed `_migrate_inline_to_blocks()` the raw hex string. That function
+  hex-decodes, and the extent read path returns block bytes undecoded, so
+  `DirManager.deserialize()` parsed hex text and the directory read back empty.
+- It took the payload off the inode, which is wrong for a directory: the spill runs
+  only after `set_inline_data()` has *refused* the new listing and left the old one
+  in place, so it spilled the old listing and discarded the new one.
+- `inode_obj.size` was never updated. `read_inode_data()` allocates its result from
+  `size` and lays extents in at their file offsets, and `size` was last written by
+  the last *successful* `set_inline_data()` — the hex length, twice the truth,
+  frozen at whatever the directory's size was when it crossed the inline boundary.
+
+And the one that hid all three: the loader called `set_inline_data("")` on a spilled
+directory, which sets the inline bit for an empty payload. `is_inline()` was then
+true, `read_inode_data()` took the inline branch, and never consulted the extents
+that were sitting there intact. Separately, mount only loaded the root's listing
+when it was inline, and `_get_dir()` answers the root from a cached manager — so a
+spilled root was never given its listing at all. The stored listing was correct the
+whole time; nothing asked for it.
+
+`MAX_INLINE_DENTRIES` is now the honest ceiling. Removing it — so a directory grows
+until the volume is full — is a further change, and would want the entries in their
+own index rather than in one inode's worth of blocks.
 
 The fix is to give directory entries their own index — the same treatment the
 inode table just got, and independent for the same reason. That is the next piece
