@@ -304,31 +304,54 @@ proc test_vfs_inode_deletion():
     let fs = vfs.VFS(dev)
     check("mount", fs.mount(), true)
 
-    ## An unlinked file that still has data keeps its inode. InodeManager.unlink
-    ## only auto-deletes when nlink <= 0 *and* size == 0, because the data
-    ## blocks still have to be reclaimed asynchronously. So this inode is
-    ## deliberately retained, and finding it in the tree afterwards is correct
-    ## rather than a leak -- fsck is what reports it as an orphan.
+    ## An unlinked file with data is deleted, and its blocks are freed.
+    ##
+    ## InodeManager.unlink() only deletes when nlink <= 0 *and* size == 0, on the
+    ## grounds that the blocks have to be reclaimed asynchronously -- but nothing
+    ## ever reclaimed them, so the inode and every block it named stayed allocated
+    ## for the life of the volume. VFS.unlink() now frees the extents and deletes
+    ## the inode once the last link is gone and no descriptor is open, which is
+    ## what POSIX says and what the asynchronous story was standing in for.
     let fd = fs.create_file("/doomed.txt", 577)
+    let doomed = fs.resolve_path("/doomed.txt")
     fs.write(fd, bytes("temporary"))
     fs.close(fd)
-    let doomed = fs.resolve_path("/doomed.txt")
+    var before: Dict = fs.allocator.summary()
     check("unlink a file with data", fs.unlink("/doomed.txt"), true)
-    let obj = fs.inode.get_inode(doomed)
-    check("an unlinked file with data keeps its inode", obj != nil, true)
-    check_int("the retained inode drops to nlink 0", obj.nlink, 0)
+    check("an unlinked file with data is deleted outright",
+          fs.inode.get_inode(doomed) == nil, true)
+    check("the unlinked name is gone from the directory",
+          fs.resolve_path("/doomed.txt"), -1)
+    check("stat reports the unlinked path as absent",
+          fs.stat("/doomed.txt")["exists"], false)
+    check("the unlinked name is not in readdir",
+          len(fs.readdir("/")) == 2, true)
     check("unmount", fs.unmount(), true)
 
     let fs2 = vfs.VFS(dev)
     check("remount", fs2.mount(), true)
-    check("the unlinked name is gone from the directory",
-          fs2.resolve_path("/doomed.txt"), -1)
-    check("stat reports the unlinked path as absent",
+    check("the deleted inode is gone from the tree", fs2.itable.has(doomed), false)
+    check("the deleted file does not reappear",
           fs2.stat("/doomed.txt")["exists"], false)
-    check("the unlinked name is not in readdir",
-          len(fs2.readdir("/")) == 2, true)
-    check("a retained orphan is still indexed", fs2.itable.has(doomed), true)
     check("unmount", fs2.unmount(), true)
+
+    ## Unlinking while a descriptor is open must keep the inode, or the open
+    ## descriptor becomes a read of freed storage. This is the case the retention
+    ## rule was actually for.
+    let fs2b = vfs.VFS(dev)
+    check("mount", fs2b.mount(), true)
+    let keepfd = fs2b.create_file("/open.txt", 577)
+    fs2b.write(keepfd, bytes("stillhere"))
+    let openino = fs2b.resolve_path("/open.txt")
+    check("unlink a file with an open descriptor", fs2b.unlink("/open.txt"), true)
+    check("the inode survives while the descriptor is open",
+          fs2b.inode.get_inode(openino) != nil, true)
+    ## The descriptor's offset sits at the end after the write, so read through
+    ## the inode rather than the fd to ask whether the content is still there.
+    check("and its data is still readable",
+          bytes_to_string(fs2b.read_inode_data(openino)), "stillhere")
+    fs2b.close(keepfd)
+    check("unmount", fs2b.unmount(), true)
 
     ## An unlinked *empty* file is deleted outright, which is the case that
     ## actually exercises removal from the tree. A deleted inode is absent from

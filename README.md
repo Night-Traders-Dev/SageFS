@@ -39,7 +39,7 @@ Status markers used below:
 | ⚠️ | implemented, but not currently called by any I/O path |
 | ❌ | stubbed, simulated, or not implemented |
 
-**Tests: 51/51 files, 1641 assertions, all passing** under the bytecode VM
+**Tests: 52/52 files, 1674 assertions, all passing** under the bytecode VM
 (`./sagemake test`). A test file that asserts nothing is reported as a failure
 rather than passing silently. The C backend compiles all 33 modules, but the assertion
 suite is run on the bytecode VM only, so a native regression would not be caught
@@ -276,7 +276,7 @@ SageFS integrates Python-like readable and C-like performant SageLang to deliver
     against this implementation
   - No lock-free hot paths, no io_uring
 
-- **Development**: 51 test files, 1641 assertions, 9 CLI tools
+- **Development**: 52 test files, 1674 assertions, 9 CLI tools
 
 The binary image format uses little-endian encoding with 4 KiB blocks and 512
 blocks per segment. The B+ tree is the exception: its node magic and its keys
@@ -384,7 +384,7 @@ What is missing is a working session setup.
 ### Run Tests
 
 ```bash
-# Full test suite — 51 files, 1641 assertions
+# Full test suite — 52 files, 1674 assertions
 ./sagemake test
 
 # A single file
@@ -586,6 +586,30 @@ came with it.** Three separate defects, each masking the next:
   write larger than 4096 bytes kept only its first 4 KiB, still reported the
   full byte count as written, and set the inode size to the full length. No error
   anywhere. Writes now spread across as many blocks as they need.
+
+**3c. Deleting data returned no space, and dedup sharing was forgotten at
+unmount.** `truncate`, `punch_hole` and `unlink` each rewrote the extent map and
+left the blocks it named marked live in the segment bitmap. `BlockAllocator` can
+only free by nid, and extents record physical blocks, so nothing ever reclaimed
+them: the space stayed allocated for the life of the volume while every report
+called it in use. `VFS.unlink()` additionally only deleted the zero-size case,
+so a file with data stayed in the inode table with `nlink` 0 forever.
+
+Fixing that needed an answer to "is anything else still using this block",
+because dedup lets two files share one. The in-memory reference counts cannot
+answer it: they are not persisted, so after a remount a shared block looked
+singly-referenced and `_cow_block()` would write straight into the copy another
+file was still reading. Mount now rebuilds the counts from the extent maps, and
+the free paths ask the rest of the filesystem what it still maps. Unlinking
+while a descriptor is open still keeps the inode; one whose descriptor is
+closed by exit is reaped at unmount. `testing/test_reclaim.sage` pins the
+freeing, the sharing across a remount, and the accounting.
+
+The unmount reaping also uncovered a migration bug: a legacy-area volume keeps
+its directory names in the area's named records, not in the directory inode's
+payload, so a mount/unmount with no changes migrated the inode metadata into the
+tree and lost every name. The migration now writes the root's listing into its
+inode. `testing/test_inodetable.sage` covers the rest.
 
 **3b. Inode numbers were reused across remounts.** `next_ino` starts at 2 and is
 advanced only by `create_inode()`. Inodes restored from disk were inserted into
@@ -877,7 +901,7 @@ entry points:
 | Command | What it does |
 | --- | --- |
 | `./sagemake build` | compiles the tools into `build/` |
-| `./sagemake test` | runs all 51 test files, 1641 assertions |
+| `./sagemake test` | runs all 52 test files, 1674 assertions |
 | `build/mkfs.sagefs <image> [--size MB] [--label NAME] [--block-size N] [--segment-size N] [--force]` | format an image |
 | `build/mkfs.sagefs --check <image>` | verify the magic number |
 | `sage --runtime bytecode -I src src/mount.sage <image> <mountpoint>` | mount via FUSE |

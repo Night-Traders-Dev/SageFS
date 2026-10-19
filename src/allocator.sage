@@ -432,6 +432,40 @@ class BlockAllocator:
 
         return results
 
+    ## Release a block by physical address, without a nid.
+    ##
+    ## Extents record physical blocks, not nids, and the NAT has no
+    ## block -> nid index. free_block() needs a nid because it also returns it
+    ## to the NAT pool. That made extents effectively unreleasable: truncate,
+    ## punch_hole and unlink could drop their mapping but the segment bitmap
+    ## still counted the block as live, so the space was never reusable.
+    ##
+    ## This invalidates the SIT bit, which is what actually decides whether a
+    ## block can be allocated again, and decrements the in-memory count. The
+    ## NAT entry for the block is left alone; after a remount the NAT does not
+    ## hold it either, and nothing reads extents through the NAT.
+    proc free_physical_block(self, physical_blk: Int) -> Bool:
+        if physical_blk < 0:
+            return false
+        if self.seg_mgr == nil:
+            return false
+        let loc = self.seg_mgr.get_block_location(physical_blk)
+        if loc == nil:
+            return false
+        let segno: Int = loc["segno"]
+        let block_offset: Int = loc["block_offset"]
+        if segno < 0 or segno >= self.seg_mgr.total_segments:
+            return false
+        let entry = self.seg_mgr.sit_entries[segno]
+        if not entry.is_valid(block_offset):
+            ## Already free. Not an error worth failing an unlink over, but do
+            ## not decrement the count twice.
+            return false
+        self.seg_mgr.invalidate_block(segno, block_offset)
+        if self.allocated_blocks > 0:
+            self.allocated_blocks = self.allocated_blocks - 1
+        return true
+
     # -------------------------------------------------------------------
     # Address lookup
     # -------------------------------------------------------------------

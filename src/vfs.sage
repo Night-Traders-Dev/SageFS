@@ -212,7 +212,11 @@ class VFS:
         self._write_block(fresh, contents)
         ## This file now owns the copy alone. The original's count drops by one --
         ## this file's reference to it -- and stays as it is for the other holders.
-        self.dedup.dec_ref(blk_addr)
+        ## When it drops to zero nothing maps the old block any more, and leaving
+        ## it allocated leaked one block per copy-on-write.
+        let remaining: Int = self.dedup.dec_ref(blk_addr)
+        if remaining <= 0 and self.allocator != nil:
+            self.allocator.free_physical_block(blk_addr)
         self.dedup.add_fingerprint(contents, fresh)
         return fresh
 
@@ -604,6 +608,16 @@ class VFS:
         if not self.sit_loaded:
             self.sit_loaded = true
             self.sit_entries_loaded = self.segment.load_sit(self.image_buf, self.sb.sit_start_blk, bs, self.image_path)
+            ## Allocation accounting lives in `allocated_blocks`, which starts at
+            ## zero on every mount -- so stats reported an empty disk after a
+            ## remount no matter how much was stored. The SIT is the source of
+            ## truth for which blocks are live, so seed the counter from it.
+            var used: Int = 0
+            var seg: Int = 0
+            while seg < len(self.segment.sit_entries):
+                used = used + self.segment.sit_entries[seg].valid_blocks
+                seg = seg + 1
+            self.allocator.allocated_blocks = used
 
         if self.inode == nil:
             self.inode = inode_module.InodeManager(self.nat)
@@ -855,8 +869,18 @@ class VFS:
                         ftype = de.file_type
                     self.dir.add_entry(de.name, de.ino, ftype)
 
+        ## A volume from the legacy area format keeps directory names in the
+        ## area's named records rather than in the directory inode's payload. The
+        ## migration below copies inode metadata into the tree, and the area is
+        ## never read again once the tree exists -- so without this the root's
+        ## listing was left behind and a mount/unmount cycle with no changes lost
+        ## every name in it.
+        if self.inode_area_migration and self.dir != nil:
+            self._save_dir(ROOT_INO, self.dir)
+
         ## Rebuild link counts from the directory tree.
         self._recompute_link_counts()
+        self._rebuild_dedup_refcounts()
 
         ## Everything now in memory came off stable storage, so nothing is dirty.
         ##
@@ -986,7 +1010,18 @@ class VFS:
         ## Through the VFS, not the inode manager: a directory that spilled to
         ## blocks has no inline payload, and reading only that made every entry
         ## in it look unreferenced, so mount recomputed their link counts to 0.
-        let children: Array = self.read_dir_entries(ino)
+        ##
+        ## The root is a special case on a volume that predates the inode tree:
+        ## its listing lives in the legacy area's named records rather than in
+        ## its own payload, and the loader has already merged those into
+        ## self.dir. Reading the payload alone there yields nothing, which made
+        ## every restored inode look unreferenced -- and with deletions reaped at
+        ## unmount, an inode with no other links was then deleted outright.
+        var children: Array = []
+        if ino == ROOT_INO and self.dir != nil:
+            children = self.dir.read_dir()
+        else:
+            children = self.read_dir_entries(ino)
         for entry in children:
             if dict_has(refs, entry.ino):
                 refs[entry.ino] = refs[entry.ino] + 1
@@ -1112,9 +1147,36 @@ class VFS:
         self.inode_entries_written = written
         self.inodes_removed = removed
 
+    ## Delete inodes whose last link is gone and which nothing has open.
+    ##
+    ## unlink() does this immediately unless a descriptor is open, because a
+    ## descriptor needs the inode to survive. Once the descriptor is closed --
+    ## or the process exits without closing it -- nothing will ever revisit the
+    ## inode, and left alone it stays in the table with its blocks allocated
+    ## forever. Unmount is the last point at which that can be noticed.
+    proc _reap_unlinked(self):
+        if self.inode == nil:
+            return
+        var doomed: Array = []
+        for ino in self.inode.list_inodes():
+            let obj = self.inode.get_inode(ino)
+            if obj == nil or obj.is_dir() or obj.nlink > 0:
+                continue
+            if self._inode_is_open(ino):
+                continue
+            push(doomed, ino)
+        for ino in doomed:
+            if self.extent != nil:
+                let candidates: Dict = self._block_set_in(ino, 0, 0x7FFFFFFF)
+                self.extent._delete_extents(ino)
+                let keep: Dict = self._block_set_excluding(ino)
+                self._free_unused(candidates, keep)
+            self.inode.delete_inode(ino)
+
     proc unmount(self) -> Bool:
         if not self.mounted:
             return false
+        self._reap_unlinked()
         self._persist_all()
         if self.sb.image_size <= 0:
             self.sb.image_size = bytes_len(self.image_buf)
@@ -2039,8 +2101,24 @@ class VFS:
             ## silently zero-filling would hand the caller data that was never
             ## written. Refuse rather than pretend.
             return false
+        let old_size: Int = inode_obj.size
         if self.extent != nil:
+            ## The block containing the new end stays: it still holds bytes below
+            ## the cut, and extents cannot represent a partial-block free.
+            let bs = self._init_block_size()
+            var first_free: Int = old_size
+            if bs > 0:
+                first_free = int((size + bs - 1) / bs) * bs
+            var candidates: Dict = {}
+            if first_free < old_size:
+                candidates = self._block_set_in(ino, first_free, old_size)
             self.extent.truncate(ino, size)
+            if len(dict_keys(candidates)) > 0:
+                let keep: Dict = self._block_set_in(ino, 0, 0x7FFFFFFF)
+                let others: Dict = self._block_set_excluding(ino)
+                for key in dict_keys(others):
+                    keep[key] = true
+                self._free_unused(candidates, keep)
         inode_obj.size = size
         self.inode.update_inode(ino)
         self._invalidate_content(ino)
@@ -2078,10 +2156,22 @@ class VFS:
         var end = offset + length
         if end > inode_obj.size:
             end = inode_obj.size
+        let hole_start: Int = int(offset / bs) * bs
+        let hole_end: Int = int((end - 1) / bs) * bs + bs
+        ## Collect what the punch is about to unmap. Doing this after the map is
+        ## rewritten yields nothing, which is how the first version of this fix
+        ## managed to free no blocks at all.
+        let candidates: Dict = self._block_set_in(ino, hole_start, hole_end)
         self.txmgr.begin()
-        self.extent.punch_hole(ino, int(offset / bs) * bs,
-                               int((end - 1) / bs) * bs + bs - int(offset / bs) * bs)
+        self.extent.punch_hole(ino, hole_start, hole_end - hole_start)
         self.txmgr.commit()
+        ## The mapping is gone; the blocks it named were not, so the segment
+        ## bitmap kept calling them live and they were never reusable.
+        let keep: Dict = self._block_set_in(ino, 0, 0x7FFFFFFF)
+        let others: Dict = self._block_set_excluding(ino)
+        for key in dict_keys(others):
+            keep[key] = true
+        self._free_unused(candidates, keep)
         ## The inode's size is unchanged -- punching a hole leaves a sparse file,
         ## not a shorter one -- but the blocks behind the range are now gone, so
         ## anything cached for this inode is stale.
@@ -2106,7 +2196,21 @@ class VFS:
         ## reason mkdir raises it.
         let target_obj = self.inode.get_inode(target_ino)
         let was_dir: Bool = target_obj != nil and target_obj.is_dir()
+        ## A file is deleted when its last link goes and no descriptor is open.
+        ## InodeManager.unlink() only deletes the zero-size case, so a file with
+        ## data stayed in the table forever, its extents and blocks unreclaimed.
+        ## Retention exists for open files, so check for one explicitly.
+        let last_link: Bool = target_obj != nil and target_obj.nlink <= 1
+        let deletable: Bool = last_link and not was_dir and not self._inode_is_open(target_ino)
         self.inode.unlink(target_ino)
+        if deletable:
+            if self.extent != nil:
+                let candidates: Dict = self._block_set_in(target_ino, 0, 0x7FFFFFFF)
+                self.extent._delete_extents(target_ino)
+                let keep: Dict = self._block_set_excluding(target_ino)
+                self._free_unused(candidates, keep)
+            if self.inode.get_inode(target_ino) != nil:
+                self.inode.delete_inode(target_ino)
         if was_dir:
             let parent_inode = self.inode.get_inode(parent_ino)
             if parent_inode != nil and parent_inode.nlink > 2:
@@ -2315,6 +2419,117 @@ class VFS:
                 dict_delete(self.content_cache, dict_keys(self.content_cache)[0])
             self.content_cache[str(ino)] = result
         return result
+
+    ## Map every block an inode's extents name whose file offset falls in
+    ## [from_off, to_off) to true. Duplicates are kept as one entry, which is
+    ## what callers want: a block is free or it is not.
+    proc _block_set_in(self, ino: Int, from_off: Int, to_off: Int) -> Dict:
+        let blocks: Dict = {}
+        if self.extent == nil:
+            return blocks
+        let bs = self._init_block_size()
+        if bs <= 0:
+            return blocks
+        for ext in self.extent._collect_extents(ino):
+            var idx: Int = 0
+            while idx < ext.length:
+                let file_off: Int = ext.file_offset + idx
+                if file_off >= from_off and file_off < to_off:
+                    let phys: Int = ext.block_addr + int(idx / bs)
+                    blocks[str(phys)] = true
+                idx = idx + bs
+        return blocks
+
+    ## Every block named by every inode except `exclude_ino`.
+    ##
+    ## Deleting or truncating cannot just free what its own map used to name:
+    ## dedup lets two files share a physical block, and the in-memory reference
+    ## counts do not survive a remount. Asking what the rest of the filesystem
+    ## still maps is the authoritative answer, and it is one walk per delete.
+    proc _block_set_excluding(self, exclude_ino: Int) -> Dict:
+        let blocks: Dict = {}
+        if self.extent == nil or self.inode == nil:
+            return blocks
+        for ino in self.inode.list_inodes():
+            if ino == exclude_ino:
+                continue
+            for ext in self.extent._collect_extents(ino):
+                let bs = self._init_block_size()
+                if bs <= 0:
+                    continue
+                var idx: Int = 0
+                while idx < ext.length:
+                    blocks[str(ext.block_addr + int(idx / bs))] = true
+                    idx = idx + bs
+        return blocks
+
+    ## Free the candidate blocks that nothing still maps, and drop their dedup
+    ## references. `keep` is the post-change block set.
+    proc _free_unused(self, candidates: Dict, keep: Dict) -> Int:
+        if self.allocator == nil:
+            return 0
+        var freed: Int = 0
+        for key in dict_keys(candidates):
+            if dict_has(keep, key):
+                continue
+            let phys: Int = tonumber(key)
+            if self.dedup != nil:
+                self.dedup.dec_ref(phys)
+            if self.allocator.free_physical_block(phys):
+                freed = freed + 1
+        return freed
+
+    ## Rebuild dedup's reference counts from the extent maps.
+    ##
+    ## Reference counts lived only in memory, so after a remount every shared
+    ## block looked singly-referenced: _cow_block() returned the block itself and
+    ## the write landed in the copy another file was still reading. Counting the
+    ## extent references restores the counts, and for this purpose a reference is
+    ## exactly an extent block -- the same unit add_fingerprint()/inc_ref() count.
+    proc _rebuild_dedup_refcounts(self):
+        if self.dedup == nil or self.extent == nil or self.inode == nil:
+            return
+        let bs = self._init_block_size()
+        if bs <= 0:
+            return
+        for ino in self.inode.list_inodes():
+            for ext in self.extent._collect_extents(ino):
+                var idx: Int = 0
+                while idx < ext.length:
+                    self.dedup.inc_ref(ext.block_addr + int(idx / bs))
+                    idx = idx + bs
+
+    proc _inode_is_open(self, ino: Int) -> Bool:
+        for f in self.fds:
+            if f != nil and f.ino == ino:
+                return true
+        return false
+
+    proc write_block(self, blk: Int, data: Bytes):
+        ## Stage for the journal only while a metadata transaction is open.
+        ##
+        ## write_block() is the device every path goes through, including
+        ## ordinary data writes inside the transaction write() opens, and a redo
+        ## image per 4 KiB of file data would fill the 32-block region. What needs
+        ## the guarantee is the metadata: the inode tree, where a torn write loses
+        ## inodes outright.
+        if self.journal_stage and self.txmgr != nil and self.txmgr.current != nil:
+            self.txmgr.stage_update(blk, data)
+        self._write_block(blk, data)
+
+    proc read_block(self, blk: Int) -> Bytes:
+        return self._read_block(blk)
+
+    proc alloc_block(self) -> Int:
+        let alloc = self.allocator.allocate_node_block("warm")
+        if alloc == nil or not alloc.is_success():
+            return 0
+        return alloc.physical_blk
+    proc _inode_is_open(self, ino: Int) -> Bool:
+        for f in self.fds:
+            if f != nil and f.ino == ino:
+                return true
+        return false
 
     proc write_block(self, blk: Int, data: Bytes):
         ## Stage for the journal only while a metadata transaction is open.
