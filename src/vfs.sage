@@ -1391,15 +1391,43 @@ class VFS:
             let append_inode = self.inode.get_inode(ino)
             if append_inode != nil:
                 start_pos = append_inode.size
+        ## Reuse a freed slot in place, or append.
+        ##
+        ## push() appends, so the descriptor index and `fd` only agree while the
+        ## table never shrinks -- which is why close() used to leave next_fd
+        ## climbing and let the array grow forever. Simply walking next_fd back
+        ## would be worse: the descriptor would be appended at the end while `fd`
+        ## named an earlier index, so every read and write through that fd would
+        ## hit whatever was in the wrong slot. Reusing the slot by index keeps the
+        ## two in step.
         let fd: Int = self.next_fd
-        self.next_fd = self.next_fd + 1
-        push(self.fds, FileDescriptor(ino, flags, start_pos))
+        if fd < len(self.fds):
+            self.fds[fd] = FileDescriptor(ino, flags, start_pos)
+        else:
+            push(self.fds, FileDescriptor(ino, flags, start_pos))
+        self.next_fd = fd + 1
         return fd
 
     proc close(self, fd: Int) -> Bool:
         if fd < 0 or fd >= len(self.fds) or self.fds[fd] == nil:
             return false
         self.fds[fd] = nil
+        ## Return the freed slot to the allocator.
+        ##
+        ## Neither happened, and the descriptor table only ever grew. close()
+        ## cleared the slot, but next_fd is a monotonically increasing counter that
+        ## nothing ever decremented, so MAX_FDS was a budget of 256 *file creations
+        ## per mount* rather than 256 concurrently open files. A session that
+        ## created and closed 256 files in a row -- which any loop does, and which
+        ## this suite's own directory tests do -- ended with a volume that would
+        ## accept no further files, with no free slot to reuse.
+        ##
+        ## The refusal says nothing about descriptors. It arrives as -1 from
+        ## create_file(), the same as a full directory or a full volume, so the
+        ## cause was invisible from the call site and the only symptom was that
+        ## SageFS stopped accepting files partway through a session.
+        if fd < self.next_fd:
+            self.next_fd = fd
         return true
 
     proc read(self, fd: Int, size: Int) -> Bytes:
@@ -1858,9 +1886,15 @@ class VFS:
             return -1
         parent_dir.add_entry(name, file_inode.ino, dir_module.DT_REG)
         self._save_dir(parent_ino, parent_dir)
+        ## Slot reuse, for the same reason as in open(): the descriptor index and
+        ## the returned fd must name the same slot, so a freed slot is refilled in
+        ## place rather than appended to.
         let fd: Int = self.next_fd
-        self.next_fd = self.next_fd + 1
-        push(self.fds, FileDescriptor(file_inode.ino, flags, 0))
+        if fd < len(self.fds):
+            self.fds[fd] = FileDescriptor(file_inode.ino, flags, 0)
+        else:
+            push(self.fds, FileDescriptor(file_inode.ino, flags, 0))
+        self.next_fd = fd + 1
         return fd
 
     ## Truncate a file to `size` bytes, updating both the extent map and the
