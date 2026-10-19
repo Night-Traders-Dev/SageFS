@@ -6,7 +6,8 @@ Maintains free segment availability in SageFS's log-structured layout.
 
 ## Mechanics
 - **Foreground GC:** Runs from the data-allocation failure path: `VFS._alloc_block_addr()` calls `run_foreground()` once and retries the allocation. Uses a **Greedy** victim selection policy (picks segment with fewest valid blocks).
-- **Background GC:** Uses a **Cost-Benefit** policy (considers segment age, hotness, and valid block count). It is not driven by a timer or idle loop; the API is there and no caller invokes it automatically.
+- **Background GC:** Uses a **Cost-Benefit** policy (considers segment age, hotness, and valid block count). There is no GC thread or idle callback in this runtime, so `VFS.write()` ticks the collector after a write has completed, and only while free segments are below 20%. It is therefore opportunistic rather than asynchronous: it never runs inside the allocation-failure path (that is foreground relief) and a workload that never writes does not drive it. `VFS.run_background_gc()` is public for a caller that has an idle moment.
+- Victim selection in a mounted filesystem considers only **data** segments. A node segment is not relocatable, so returning one as a victim would stop the collector on a candidate it must refuse; the type filter lets it find the next data segment instead.
 - `do_gc(seg_id)`: a segment with no live blocks is freed. A segment with
   live **data** blocks is relocated (see below) and then freed. A **node**
   segment with live blocks is refused: node blocks are B+-tree nodes addressed

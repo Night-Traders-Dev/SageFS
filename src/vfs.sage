@@ -1973,7 +1973,28 @@ class VFS:
         ## The cached copy of this inode's content is now wrong.
         self._invalidate_content(f.ino)
         f.pos = f.pos + written
+        ## Opportunistic background collection. There is no worker thread or
+        ## idle loop in this runtime, so "background" means "after a write has
+        ## already completed, not on the allocation failure path". The threshold
+        ## keeps it from running while the volume has room, and relocation here
+        ## is the same code the foreground path uses.
+        self._maybe_run_background_gc()
         return written
+
+    ## Run one cost-benefit collection step if the free-segment level is below
+    ## the background threshold. Public so a caller with an idle moment can tick
+    ## the collector; write() calls it after completing a write.
+    proc run_background_gc(self) -> Bool:
+        if self.gc == nil or self._gc_retrying:
+            return false
+        return self.gc.run_background()
+
+    proc _maybe_run_background_gc(self):
+        if self.gc == nil or self._gc_retrying:
+            return
+        if not self.gc.needs_gc():
+            return
+        self.run_background_gc()
 
     proc lseek(self, fd: Int, offset: Int, whence: Int) -> Int:
         if fd < 0 or fd >= len(self.fds) or self.fds[fd] == nil:

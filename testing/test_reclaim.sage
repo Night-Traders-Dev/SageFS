@@ -327,6 +327,59 @@ check("the file that was already there is intact",
       checksum.sha256(read_back(fex, "/keep.bin")), keep_hash)
 check("unmount", fex.unmount(), true)
 
+## ---- a completed write ticks background GC once space is low ----
+##
+## There is no GC thread in this runtime, so the collector is driven from the
+## write path after the write has completed: not in the allocation failure path,
+## which is foreground relief, and only below the background free-space
+## threshold.
+let bg_dev: String = "/tmp/sagefs_reclaim_bg.img"
+mkfs.format_device(bg_dev, {"device": bg_dev, "size_mb": 64, "label": "BackgroundGC",
+                            "block_size": 4096, "segment_size": 128,
+                            "force": true, "check": false})
+let fbg: vfs.VFS = vfs.VFS(bg_dev)
+check("background image mounts", fbg.mount(), true)
+let bg_keep: Bytes = blocks_of(8192, 301)
+let bg_keep_ino: Int = write_file(fbg, "/bg_keep.bin", bg_keep)
+check("background GC stays quiet above its threshold",
+      fbg.gc.get_stats()["background_runs"], 0)
+
+## Fill through the segment manager until free space is below 20%. The fill
+## blocks are valid in the SIT and owned by no extent, so a collection can
+## reclaim those segments without touching the file.
+while fbg.segment.free_segment_percent() >= 20:
+    if fbg.segment.allocate_block("data_warm") == nil:
+        break
+check("free space is below the background threshold",
+      fbg.segment.free_segment_percent() < 20, true)
+## Victim selection skips current log heads, so make a reusable candidate: a
+## full data segment that is not the active one, with one block released.
+let bg_head: Int = fbg.segment.current_segments["data_warm"]
+var bg_dirty: Int = -1
+var bgi: Int = 0
+while bgi < fbg.segment.total_segments:
+    let bge = fbg.segment.get_entry(bgi)
+    if bgi != bg_head and bge.seg_type <= 2 and bge.valid_blocks == fbg.segment.blocks_per_segment:
+        bg_dirty = bgi
+        break
+    bgi = bgi + 1
+check("a full data segment can be dirtied", bg_dirty >= 0, true)
+fbg.segment.invalidate_block(bg_dirty, 0)
+let bg_new: Bytes = blocks_of(8192, 302)
+let bg_new_ino: Int = write_file(fbg, "/bg_new.bin", bg_new)
+check("the write completed", bg_new_ino > 0, true)
+check("a write below the threshold ran background GC",
+      fbg.gc.get_stats()["background_runs"], 1)
+check("and it reclaimed a segment", fbg.gc.get_stats()["segments_freed"] >= 1, true)
+check("the chosen victim is free", fbg.segment.get_entry(bg_dirty).valid_blocks, 0)
+check("and back on the free list",
+      array_contains(fbg.segment.free_segments, bg_dirty), true)
+check("the file that was there is intact",
+      checksum.sha256(read_back(fbg, "/bg_keep.bin")), checksum.sha256(bg_keep))
+check("and the new file reads back",
+      checksum.sha256(read_back(fbg, "/bg_new.bin")), checksum.sha256(bg_new))
+check("unmount", fbg.unmount(), true)
+
 
 print("  Results: " + str(passed) + "/" + str(passed + failed) + " passed")
 if failed > 0:

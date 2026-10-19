@@ -16,10 +16,16 @@ class GarbageCollector:
         self.segments_refused = 0
 
     proc select_victim(self, policy: String) -> Int:
+        ## With a mounted VFS the collector intends to relocate, so candidates
+        ## are restricted to data segments. Node segments would only be selected
+        ## and then refused, because their B+-tree nodes are addressed by
+        ## physical pointer. A standalone collector has no relocation path and
+        ## keeps the type-agnostic selection.
+        let data_only: Bool = self.vfs != nil
         if policy == "greedy":
-            return self.sm.get_victim_greedy()
+            return self.sm.get_victim_greedy(data_only)
         elif policy == "cost-benefit":
-            return self.sm.get_victim_cost_benefit()
+            return self.sm.get_victim_cost_benefit(data_only)
         return -1
 
     ## Reclaim a segment by relocating its live blocks elsewhere, then freeing it.

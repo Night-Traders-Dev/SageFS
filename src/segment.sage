@@ -877,12 +877,18 @@ class SegmentManager:
     ##
     ## Returns:
     ##   Segment number of the best victim, or -1 if no candidates exist.
-    proc get_victim_greedy(self) -> Int:
+    proc get_victim_greedy(self, data_only: Bool = false) -> Int:
         let best_segno = -1
         let best_valid = self.blocks_per_segment + 1  # Sentinel: higher than any real value
 
         for i in range(self.total_segments):
             let entry = self.sit_entries[i]
+            ## Relocation only knows how to rewrite extent maps. A node segment
+            ## selected as a victim is refused by do_gc anyway, so filtering it
+            ## out here lets the collector find the next data segment instead of
+            ## stopping on a candidate it can never use.
+            if data_only and (entry.seg_type < 0 or entry.seg_type > 2):
+                continue
             # Candidate must have some valid blocks (not empty) and not be full.
             # Empty segments are already in the free list — no GC needed.
             # We also skip current active segments to avoid conflicts.
@@ -924,12 +930,14 @@ class SegmentManager:
     ##
     ## Returns:
     ##   Segment number of the best victim, or -1 if no candidates exist.
-    proc get_victim_cost_benefit(self) -> Int:
+    proc get_victim_cost_benefit(self, data_only: Bool = false) -> Int:
         let best_segno = -1
         let best_score = -1
 
         for i in range(self.total_segments):
             let entry = self.sit_entries[i]
+            if data_only and (entry.seg_type < 0 or entry.seg_type > 2):
+                continue
             # Same candidate criteria as greedy
             if entry.valid_blocks > 0 and entry.valid_blocks < self.blocks_per_segment:
                 # Skip currently active segments
