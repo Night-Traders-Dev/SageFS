@@ -1,7 +1,14 @@
+import segment as seg_module
+
 class GarbageCollector:
-    proc init(self, segment_manager, allocator):
+    proc init(self, segment_manager, allocator, vfs = nil):
         self.sm = segment_manager
         self.allocator = allocator
+        ## Set by the mounted VFS. Without it relocation cannot rewrite the
+        ## extent maps that name the blocks, so do_gc keeps refusing live
+        ## segments instead of discarding them.
+        self.vfs = vfs
+        self.gc_active = false
         self.foreground_runs = 0
         self.background_runs = 0
         self.blocks_moved = 0
@@ -50,8 +57,34 @@ class GarbageCollector:
             i = i + 1
 
         if live > 0:
-            self.segments_refused = self.segments_refused + 1
-            return false
+            if self.vfs == nil:
+                ## Standalone collector (the unit tests build one): no way to
+                ## find the owners of the blocks, so refuse as before.
+                self.segments_refused = self.segments_refused + 1
+                return false
+            let type_name: String = seg_module.seg_type_to_string(entry.seg_type)
+            if type_name != "data_hot" and type_name != "data_warm" and type_name != "data_cold":
+                ## Node-segment blocks are B+-tree nodes addressed by physical
+                ## pointer from their parents. Relocating one requires rewriting
+                ## the path to it; copying the bytes alone would leave the tree
+                ## pointing at the old block.
+                self.segments_refused = self.segments_refused + 1
+                return false
+            if self.gc_active:
+                return false
+            self.gc_active = true
+            let moved: Int = self.vfs.relocate_data_segment(seg_id)
+            self.gc_active = false
+            if moved < 0:
+                self.segments_refused = self.segments_refused + 1
+                return false
+            self.blocks_moved = self.blocks_moved + moved
+            ## Relocation rewrote every mapping that named a block there; any
+            ## valid bit still set is a reservation this call created and the
+            ## VFS job leaves behind only on failure.
+            self.sm.free_segment(seg_id)
+            self.segments_freed = self.segments_freed + 1
+            return true
 
         ## Entirely invalid: nothing to lose, so reclaiming it is safe.
         self.sm.free_segment(seg_id)

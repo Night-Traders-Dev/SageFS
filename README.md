@@ -39,7 +39,7 @@ Status markers used below:
 | ⚠️ | implemented, but not currently called by any I/O path |
 | ❌ | stubbed, simulated, or not implemented |
 
-**Tests: 52/52 files, 1677 assertions, all passing** under the bytecode VM
+**Tests: 52/52 files, 1701 assertions, all passing** under the bytecode VM
 (`./sagemake test`). A test file that asserts nothing is reported as a failure
 rather than passing silently. The C backend compiles all 33 modules, but the assertion
 suite is run on the bytecode VM only, so a native regression would not be caught
@@ -276,7 +276,7 @@ SageFS integrates Python-like readable and C-like performant SageLang to deliver
     against this implementation
   - No lock-free hot paths, no io_uring
 
-- **Development**: 52 test files, 1677 assertions, 9 CLI tools
+- **Development**: 52 test files, 1701 assertions, 9 CLI tools
 
 The binary image format uses little-endian encoding with 4 KiB blocks and 512
 blocks per segment. The B+ tree is the exception: its node magic and its keys
@@ -384,7 +384,7 @@ What is missing is a working session setup.
 ### Run Tests
 
 ```bash
-# Full test suite — 52 files, 1677 assertions
+# Full test suite — 52 files, 1701 assertions
 ./sagemake test
 
 # A single file
@@ -610,6 +610,32 @@ its directory names in the area's named records, not in the directory inode's
 payload, so a mount/unmount with no changes migrated the inode metadata into the
 tree and lost every name. The migration now writes the root's listing into its
 inode. `testing/test_inodetable.sage` covers the rest.
+
+**3d. Garbage collection refused every segment that held data, and the
+segment map ran past the end of the volume.** `do_gc` counted the valid blocks
+in a victim and, if there were any, returned without touching it. Its comments
+explained that relocation needed to know which inode owned each block, and
+nothing could answer that, so the collector declined rather than discarding
+live data (which an earlier version did).
+
+Data blocks are now relocated. `VFS.relocate_data_segment()` walks the extent
+maps, copies each live block outside the victim, moves dedup's fingerprint and
+reference count to the new address, and rewrites the extents -- splitting runs
+that are no longer physically contiguous. A valid block with no owner is a
+stale bit or an unclaimed preallocation and is released. Node segments are
+still refused: their B+-tree nodes are addressed by physical pointer from the
+parent, so moving one means rewriting the path to it. `testing/test_reclaim.sage`
+covers relocation of ordinary and dedup-shared files across a remount.
+
+While building that test, the geometry it depends on turned out to be wrong.
+`SegmentManager` always used 512 blocks per segment, while mount derived the
+segment count from the superblock's `segment_size` (128 in the test images) and
+did not subtract the metadata area. A 64 MB volume therefore believed it had 127
+segments of 512 blocks, ending at block 65039 of 16368; allocating into the high
+ones wrote past the declared volume. The manager now takes the superblock's
+segment size, and the count is `(total_blocks - main_start) / segment_size`.
+`mkfs` makes the same calculation for its 64-segment minimum, and refuses a
+`segment_size` larger than the 512-bit SIT bitmap can describe.
 
 **3b. Inode numbers were reused across remounts.** `next_ino` starts at 2 and is
 advanced only by `create_inode()`. Inodes restored from disk were inserted into
@@ -901,7 +927,7 @@ entry points:
 | Command | What it does |
 | --- | --- |
 | `./sagemake build` | compiles the tools into `build/` |
-| `./sagemake test` | runs all 52 test files, 1677 assertions |
+| `./sagemake test` | runs all 52 test files, 1701 assertions |
 | `build/mkfs.sagefs <image> [--size MB] [--label NAME] [--block-size N] [--segment-size N] [--force]` | format an image |
 | `build/mkfs.sagefs --check <image>` | verify the magic number |
 | `sage --runtime bytecode -I src src/mount.sage <image> <mountpoint>` | mount via FUSE |

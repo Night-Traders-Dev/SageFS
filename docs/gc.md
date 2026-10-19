@@ -7,27 +7,45 @@ Maintains free segment availability in SageFS's log-structured layout.
 ## Mechanics
 - **Foreground GC:** Triggers synchronously when free segments fall below the threshold. Uses a **Greedy** victim selection policy (picks segment with fewest valid blocks).
 - **Background GC:** Runs during idle periods. Uses a **Cost-Benefit** policy (considers segment age, hotness, and valid block count).
-- `do_gc(seg_id)`: **Refuses to reclaim a segment that holds live data.**
-  Relocation is not implemented. It counts the valid blocks and, if there are
-  any, increments `segments_refused` and returns false without touching the
-  segment. A segment with no live blocks is freed, since there is nothing to
-  lose.
+- `do_gc(seg_id)`: a segment with no live blocks is freed. A segment with
+  live **data** blocks is relocated (see below) and then freed. A **node**
+  segment with live blocks is refused: node blocks are B+-tree nodes addressed
+  by physical pointer from their parent, so moving one means rewriting the path
+  to it, which is the wandering-tree problem the NAT was meant to avoid.
+  A collector that declines to run is a bug; one that deletes live data is a
+  catastrophe.
 
-  It previously walked the validity bitmap, incremented `blocks_moved` for each
-  valid block, and then called `free_segment()` — which clears the bitmap and
-  returns the segment to the free list. Every live block in it was discarded,
-  and `blocks_moved` was incremented for data that had not been moved anywhere.
+### Relocation
 
-  Doing this properly requires knowing which inode owns each block so its mapping
-  can be rewritten after the copy. That question cannot be answered today:
-  `NodeAddressTable` resolves a nid to a block and can update one, but there is
-  no block -> nid index, and the extent tree — which is what actually locates
-  file data — is not persisted at all. Copying bytes under those conditions
-  yields a filesystem that finds neither the old data nor the new copy.
+`VFS.relocate_data_segment()` does the work:
 
-  A consequence worth knowing: `needs_gc()` can report true while nothing can be
-  reclaimed, because every candidate still holds live data. That is the honest
-  state, and preferable to reporting progress that is not being made.
+1. Walk every inode's extents and build a block -> extent-record map for the
+   victim's live blocks. (Expanding runs to blocks costs one walk of the extent
+   tree, which GC can afford; the alternative is an index every write would have
+   to maintain.)
+2. Mark the victim's free blocks valid. This stops the allocator from choosing
+   the victim as its destination and making relocation a no-op loop. They are
+   invalidated again if the move fails.
+3. For each live block with an owner: allocate outside the victim, copy the
+   bytes, move dedup's fingerprint and reference count to the new address, and
+   free the old SIT bit and nid.
+4. Rewrite the affected extent maps. An extent whose blocks are no longer
+   physically contiguous -- because one of them moved -- is split into per-block
+   records. Extents that contain none of the moved blocks are left as they are.
+5. A valid block with no extent owner is a stale SIT bit or a preallocation that
+   was never claimed; it is released, and any preallocation cache entry naming it
+   is dropped.
+
+Only after all of that does the collector call `free_segment()`.
+
+The extent tree *is* persisted (superblock `extent_root_blk`), so an earlier
+version of this note claiming it was not was wrong. What did not exist was a
+block -> nid index; `NodeAddressTable.lookup_nid()` now keeps one, which also
+lets deletion return the nid to its pool.
+
+A consequence worth knowing: `needs_gc()` can report true while nothing can be
+reclaimed if every candidate is a node segment. That is the honest state, and
+preferable to reporting progress that is not being made.
 
 ## API
 - `run_foreground() -> Bool`

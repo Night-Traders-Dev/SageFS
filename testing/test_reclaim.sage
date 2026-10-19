@@ -14,6 +14,7 @@
 
 import vfs
 import mkfs
+import checksum
 
 var passed: Int = 0
 var failed: Int = 0
@@ -159,6 +160,91 @@ check("the allocator counts the blocks the SIT calls live",
 check("and reports the rest as free",
       summary["free_blocks"], summary["total_blocks"] - live)
 check("unmount", fs3.unmount(), true)
+
+## ---- garbage collection moves live data, then frees the segment ----
+##
+## The collector used to refuse any segment with live blocks, because nothing
+## could say which extent named a block. Relocation now walks the extent maps,
+## copies each block elsewhere, rewrites the extents (splitting runs that are
+## no longer physically contiguous), and keeps dedup's fingerprint and reference
+## count pointing at the bytes rather than the old address.
+let gc_dev: String = "/tmp/sagefs_reclaim_gc.img"
+mkfs.format_device(gc_dev, {"device": gc_dev, "size_mb": 64, "label": "ReclaimGC",
+                            "block_size": 4096, "segment_size": 128,
+                            "force": true, "check": false})
+let fgc: vfs.VFS = vfs.VFS(gc_dev)
+check("gc image mounts", fgc.mount(), true)
+let gc_last: Int = fgc.segment.get_physical_block(fgc.segment.total_segments - 1,
+                                                  fgc.segment.blocks_per_segment - 1)
+check("the segment map ends inside the volume", gc_last < fgc.sb.total_blocks, true)
+check("and its segments use the superblock's size",
+      fgc.segment.blocks_per_segment, fgc.sb.segment_size)
+
+let a_data: Bytes = blocks_of(8192, 5)
+let b_data: Bytes = blocks_of(8192, 61)
+let c_data: Bytes = blocks_of(8192, 117)
+let a_ino: Int = write_file(fgc, "/gc_a.bin", a_data)
+let b_ino: Int = write_file(fgc, "/gc_b.bin", b_data)
+let c_ino: Int = write_file(fgc, "/gc_c.bin", c_data)
+let a_hash: String = checksum.sha256(a_data)
+let b_hash: String = checksum.sha256(b_data)
+let c_hash: String = checksum.sha256(c_data)
+
+let a_exts: Array = fgc.extent._collect_extents(a_ino)
+let victim: Int = fgc.segment.get_block_location(a_exts[0].block_addr)["segno"]
+let victim_before: Int = fgc.segment.get_entry(victim).valid_blocks
+check("the victim holds live blocks", victim_before > 0, true)
+check("gc reclaims it", fgc.gc.do_gc(victim), true)
+check("the segment is now free", fgc.segment.get_entry(victim).valid_blocks, 0)
+check("and is back on the free list",
+      array_contains(fgc.segment.free_segments, victim), true)
+check("blocks were reported as moved", fgc.gc.blocks_moved > 0, true)
+check("one segment was freed", fgc.gc.segments_freed, 1)
+
+proc read_back(fs, path: String) -> Bytes:
+    let fd: Int = fs.open(path, 0)
+    let size: Int = fs.stat(path)["size"]
+    let data: Bytes = fs.read(fd, size)
+    fs.close(fd)
+    return data
+
+check("the first file survived relocation", checksum.sha256(read_back(fgc, "/gc_a.bin")), a_hash)
+check("the second did too", checksum.sha256(read_back(fgc, "/gc_b.bin")), b_hash)
+check("and the third", checksum.sha256(read_back(fgc, "/gc_c.bin")), c_hash)
+
+## A shared block has two extent owners but only one copy. Moving it must
+## repoint both, and the reference count must still say 2 or editing one file
+## will write into the copy the other is reading.
+write_file(fgc, "/gc_s1.bin", flat(4096, 123))
+write_file(fgc, "/gc_s2.bin", flat(4096, 123))
+let s1_ino: Int = fgc.resolve_path("/gc_s1.bin")
+let s1_exts: Array = fgc.extent._collect_extents(s1_ino)
+let shared_blk: Int = s1_exts[0].block_addr
+let s_seg: Int = fgc.segment.get_block_location(shared_blk)["segno"]
+let s2_exts: Array = fgc.extent._collect_extents(fgc.resolve_path("/gc_s2.bin"))
+check("the pair shares a block", s2_exts[0].block_addr, shared_blk)
+check("gc reclaims the shared block's segment", fgc.gc.do_gc(s_seg), true)
+let new_s1: Array = fgc.extent._collect_extents(s1_ino)
+let new_s2: Array = fgc.extent._collect_extents(fgc.resolve_path("/gc_s2.bin"))
+check("both still name the same block", new_s2[0].block_addr, new_s1[0].block_addr)
+check("which is the relocated copy, not the old address", new_s1[0].block_addr == shared_blk, false)
+check("and the reference count moved with it", fgc.dedup.ref_count(new_s1[0].block_addr), 2)
+
+let sfd: Int = fgc.open("/gc_s1.bin", vfs.O_WRONLY)
+fgc.write(sfd, flat(4096, 77))
+fgc.close(sfd)
+let s2_now: Bytes = read_back(fgc, "/gc_s2.bin")
+check("editing one holder did not corrupt the other", bytes_get(s2_now, 0), 123)
+check("the edited file holds the edit", bytes_get(read_back(fgc, "/gc_s1.bin"), 0), 77)
+
+check("unmount", fgc.unmount(), true)
+let fgc2: vfs.VFS = vfs.VFS(gc_dev)
+check("remount", fgc2.mount(), true)
+check("relocated data survives a remount",
+      checksum.sha256(read_back(fgc2, "/gc_a.bin")), a_hash)
+check("as does the file whose segment was reclaimed last",
+      checksum.sha256(read_back(fgc2, "/gc_b.bin")), b_hash)
+check("unmount", fgc2.unmount(), true)
 
 print("  Results: " + str(passed) + "/" + str(passed + failed) + " passed")
 if failed > 0:

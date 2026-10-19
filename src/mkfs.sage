@@ -124,6 +124,11 @@ let WHOLE_FILE_READ_CEILING: Int = 104857600
 proc format_device(dev: String, opts: Dict) -> Bool:
     let block_size = opts["block_size"]
     let segment_size = opts["segment_size"]
+    ## The SIT stores one bit per block in a fixed 512-bit bitmap, so a segment
+    ## larger than that cannot be described on disk.
+    if segment_size <= 0 or segment_size > 512:
+        print("mkfs: segment_size must be in 1..512 blocks, got " + str(segment_size))
+        return 1
     let size_bytes = opts["size_mb"] * 1024 * 1024
     ## Blocks in the whole image, including the checksum region at the end.
     let image_blocks = size_bytes / block_size
@@ -139,9 +144,15 @@ proc format_device(dev: String, opts: Dict) -> Bool:
     let csum_blocks: Int = csum.region_blocks_for(image_blocks, block_size)
     let total_blocks: Int = image_blocks - csum_blocks
 
-    if total_blocks / segment_size < 64:
+    ## Count the segments that can actually hold data. The metadata areas ahead
+    ## of the main area consume whole segments, and treating total_blocks as if
+    ## all of it were usable overstated the free space (and, in the segment
+    ## manager, made the tail of the segment map point past the volume).
+    let layout_for_check: Dict = superblock.compute_layout(total_blocks, block_size, segment_size)
+    let usable_segments: Int = int((total_blocks - layout_for_check["main_start"]) / segment_size)
+    if usable_segments < 64:
         print "error: volume too small — need at least 64 segments"
-        print "       (current: " + str(total_blocks / segment_size) + " segments)"
+        print "       (current: " + str(usable_segments) + " segments)"
         return false
 
     print "Formatting " + dev + " as SageFS..."

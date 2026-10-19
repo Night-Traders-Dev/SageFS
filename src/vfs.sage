@@ -571,11 +571,28 @@ class VFS:
 
         let bs = self._init_block_size()
         let total_blks = self._init_total_blocks()
-        let seg_sz = self._init_segment_size()
+        let seg_sz_raw = self._init_segment_size()
         let main_start = self.sb.main_start_blk
         let nat_start = self.sb.nat_start_blk
         let sit_start = self.sb.sit_start_blk
-        let total_segs = int(total_blks / seg_sz)
+        ## A volume's segment_size is what both the segment count and the
+        ## SIT bitmap have to agree on. They did not: the manager was built
+        ## with the fixed 512-block shape while this division used the
+        ## superblock value, so a 128-block-segment volume got four times the
+        ## real number of segments and handed out blocks past the end of the
+        ## volume.
+        var seg_sz = seg_sz_raw
+        if seg_sz <= 0:
+            seg_sz = 512
+        if seg_sz > 512:
+            print("SageFS: segment_size " + str(seg_sz) + " exceeds the SIT bitmap; using 512")
+            seg_sz = 512
+        ## Segment numbers are relative to the main area. The count has to be
+        ## the number of segments that fit *after* main_start, not total_blocks
+        ## divided on its own: the difference is the metadata area, and ignoring
+        ## it made the last few segments cover blocks that are past the end of
+        ## the volume.
+        let total_segs = int((total_blks - main_start) / seg_sz)
         let nat_blocks = 64
         let total_nat_blocks_val = nat_blocks
 
@@ -583,7 +600,7 @@ class VFS:
             let main_start_blk_val = main_start
             if main_start_blk_val <= 0:
                 main_start_blk_val = 8
-            self.segment = seg_module.SegmentManager(total_segs, bs, main_start_blk_val)
+            self.segment = seg_module.SegmentManager(total_segs, bs, main_start_blk_val, seg_sz)
 
         if self.nat == nil:
             let nat_start_blk_val = nat_start
@@ -690,7 +707,7 @@ class VFS:
                 print("SageFS: journal recovery replayed " + str(replayed) + " block(s).")
 
         if self.gc == nil:
-            self.gc = gc_module.GarbageCollector(self.segment, self.allocator)
+            self.gc = gc_module.GarbageCollector(self.segment, self.allocator, self)
 
         if self.snapshot == nil:
             self.snapshot = snap_module.SnapshotEngine()
@@ -2498,6 +2515,226 @@ class VFS:
                 while idx < ext.length:
                     self.dedup.inc_ref(ext.block_addr + int(idx / bs))
                     idx = idx + bs
+
+    ## relocate_data_segment — Move every live block out of a data segment.
+    ##
+    ## Returns the number of blocks moved, or -1 if the segment could not be
+    ## emptied. The caller (GarbageCollector.do_gc) frees the segment only on
+    ## success.
+    ##
+    ## Only data segments are eligible. Node-segment blocks hold B+-tree nodes,
+    ## and children are addressed by physical block number in their parent's
+    ## pointers; moving one means rewriting every ancestor, which is the
+    ## wandering-tree problem the NAT exists to avoid and is not something this
+    ## walk can do. A data block, by contrast, is named by exactly one extent
+    ## (or by several when dedup shares it), and those records are rewritten
+    ## here.
+    ##
+    ## Free blocks in the victim are marked valid before anything is allocated,
+    ## which stops the allocator from handing the segment back out as the
+    ## destination and turning relocation into a no-op loop. They are invalidated
+    ## again if the move fails.
+    proc relocate_data_segment(self, segno: Int) -> Int:
+        if self.segment == nil or self.allocator == nil or self.extent == nil or self.inode == nil:
+            return -1
+        if segno < 0 or segno >= self.segment.total_segments:
+            return -1
+        let entry = self.segment.sit_entries[segno]
+        if entry == nil:
+            return -1
+        if entry.seg_type < 0 or entry.seg_type > 2:
+            ## Not a data segment; see the note above.
+            return -1
+        let bs = self._init_block_size()
+        if bs <= 0:
+            return -1
+        let bps = self.segment.blocks_per_segment
+        let seg_start = self.segment.get_physical_block(segno, 0)
+        let seg_end = seg_start + bps
+
+        ## The blocks that must be moved, before any of them is touched.
+        var live = []
+        var off = 0
+        while off < bps:
+            if entry.is_valid(off):
+                push(live, seg_start + off)
+            off = off + 1
+        if len(live) == 0:
+            return 0
+
+        ## Who maps each live block. Expanding every extent to blocks costs one
+        ## walk of the extent tree, which GC can afford; the alternative is an
+        ## index that would have to be maintained by every write path.
+        var owners = {}
+        for ino in self.inode.list_inodes():
+            for ext in self.extent._collect_extents(ino):
+                var remaining: Int = ext.length
+                var fo: Int = ext.file_offset
+                var k: Int = 0
+                let blocks_needed: Int = int((ext.length + bs - 1) / bs)
+                while k < blocks_needed:
+                    let blk: Int = ext.block_addr + k
+                    if blk >= seg_start and blk < seg_end:
+                        let key = str(blk)
+                        if not dict_has(owners, key):
+                            owners[key] = []
+                        push(owners[key], {"ino": ino, "file_offset": fo})
+                    fo = fo + bs
+                    remaining = remaining - bs
+                    k = k + 1
+
+        var reserved = []
+        off = 0
+        while off < bps:
+            if not entry.is_valid(off):
+                entry.mark_valid(off)
+                push(reserved, off)
+            off = off + 1
+
+        var moved = {}
+        var moved_count: Int = 0
+        var failed: Bool = false
+        var li: Int = 0
+        while li < len(live):
+            let old_blk: Int = live[li]
+            let key = str(old_blk)
+            if not dict_has(owners, key):
+                ## Valid in the SIT but no extent names it. Either a stale bit
+                ## left by an older delete or a block reserved for preallocation
+                ## that was never claimed. Drop any cache entry that still holds
+                ## it, then release it.
+                self._drop_preallocated(old_blk)
+                self.allocator.free_physical_block(old_blk)
+                li = li + 1
+                continue
+
+            ## Allocate outside the victim. The reservation above should make
+            ## this succeed first time; the loop is a guard for a cached block
+            ## that was reserved before the victim was chosen.
+            var dest: Any = nil
+            var tries: Int = 0
+            while tries < 32:
+                let alloc = self.allocator.allocate_data_block("cold")
+                if not alloc.is_success():
+                    break
+                if alloc.physical_blk >= seg_start and alloc.physical_blk < seg_end:
+                    self.allocator.free_block(alloc.nid)
+                    tries = tries + 1
+                    continue
+                dest = alloc
+                break
+            if dest == nil:
+                failed = true
+                break
+
+            let contents: Bytes = self._read_block(old_blk)
+            self._write_block(dest.physical_blk, contents)
+
+            ## Keep dedup's view of the block: the fingerprint must follow the
+            ## bytes, and the reference count is the number of extent records
+            ## that will name the new block.
+            let refs: Int = self.dedup.ref_count(old_blk)
+            if refs > 0:
+                self.dedup.remove_block(old_blk)
+                self.dedup.add_fingerprint(contents, dest.physical_blk)
+                var extra: Int = 1
+                while extra < refs:
+                    self.dedup.inc_ref(dest.physical_blk)
+                    extra = extra + 1
+
+            ## This also invalidates the old SIT bit, returns its nid and keeps
+            ## the allocated count level (the destination added one).
+            self.allocator.free_physical_block(old_blk)
+            moved[key] = dest.physical_blk
+            moved_count = moved_count + 1
+            li = li + 1
+
+        if failed:
+            ## The blocks already moved are consistent and the extents below
+            ## still have to be rewritten; do that, then leave the segment
+            ## allocated with its remaining live blocks. Freeing it would discard
+            ## them.
+            pass
+
+        ## Rewrite the extent maps that name a moved block. Runs containing one
+        ## are split per block, because the moved block is no longer physically
+        ## adjacent to its neighbours. Extents that contain none are left alone.
+        var affected = {}
+        for key in dict_keys(moved):
+            let list = owners[key]
+            var oi: Int = 0
+            while oi < len(list):
+                let ino: Int = list[oi]["ino"]
+                affected[str(ino)] = ino
+                oi = oi + 1
+
+        for ikey in dict_keys(affected):
+            let ino: Int = affected[ikey]
+            let exts: Array = self.extent._collect_extents(ino)
+            var rebuilt = []
+            var changed: Bool = false
+            for ext in exts:
+                let blocks_needed: Int = int((ext.length + bs - 1) / bs)
+                var hits: Bool = false
+                var k: Int = 0
+                while k < blocks_needed:
+                    if dict_has(moved, str(ext.block_addr + k)):
+                        hits = true
+                    k = k + 1
+                if not hits:
+                    push(rebuilt, {"fo": ext.file_offset, "blk": ext.block_addr, "len": ext.length})
+                    continue
+                changed = true
+                var remaining: Int = ext.length
+                var fo: Int = ext.file_offset
+                k = 0
+                while k < blocks_needed:
+                    let old_blk: Int = ext.block_addr + k
+                    var new_blk: Int = old_blk
+                    if dict_has(moved, str(old_blk)):
+                        new_blk = moved[str(old_blk)]
+                    var chunk: Int = bs
+                    if remaining < bs:
+                        chunk = remaining
+                    push(rebuilt, {"fo": fo, "blk": new_blk, "len": chunk})
+                    fo = fo + chunk
+                    remaining = remaining - chunk
+                    k = k + 1
+            if changed:
+                self.extent._delete_extents(ino)
+                for r in rebuilt:
+                    self.extent.insert_extent(ino, r["fo"], r["blk"], r["len"], false)
+
+        if failed:
+            ## Return the free blocks this call reserved; the segment stays in
+            ## service with the blocks it still holds.
+            var ri: Int = 0
+            while ri < len(reserved):
+                entry.mark_invalid(reserved[ri])
+                ri = ri + 1
+            return -1
+
+        return moved_count
+
+    ## Drop any preallocated block with this address, so a reservation for a
+    ## future write is not handed out after GC reclaimed it.
+    proc _drop_preallocated(self, physical_blk: Int):
+        if self.allocator == nil:
+            return
+        let keys = dict_keys(self.allocator.prealloc_cache)
+        for key in keys:
+            let cache = self.allocator.prealloc_cache[key]
+            var kept = []
+            var changed: Bool = false
+            var i: Int = 0
+            while i < len(cache):
+                if cache[i]["physical_blk"] == physical_blk:
+                    changed = true
+                else:
+                    push(kept, cache[i])
+                i = i + 1
+            if changed:
+                self.allocator.prealloc_cache[key] = kept
 
     proc _inode_is_open(self, ino: Int) -> Bool:
         for f in self.fds:

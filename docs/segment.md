@@ -4,13 +4,14 @@
 
 ## Purpose
 
-SageFS's storage layer is log-structured, inspired by F2FS. Physical space is divided into fixed-size **segments** (default 512 blocks = 2 MiB). The Segment Manager tracks per-segment valid-block bitmaps and implements **multi-head logging** with 6 concurrent log zones, separating hot/warm/cold data and node blocks to minimize garbage-collection overhead.
+SageFS's storage layer is log-structured, inspired by F2FS. Physical space is divided into **segments** whose size comes from the superblock (default 512 blocks = 2 MiB; the SIT bitmap cannot describe more than 512). The Segment Manager tracks per-segment valid-block bitmaps and implements **multi-head logging** with 6 concurrent log zones, separating hot/warm/cold data and node blocks to minimize garbage-collection overhead.
 
 ## Constants
 
 | Constant | Value | Meaning |
 |----------|-------|---------|
-| `BLOCKS_PER_SEGMENT` | `512` | Blocks per segment (2 MiB @ 4K blocks) |
+| `BLOCKS_PER_SEGMENT` | `512` | Maximum segment size, and the default when a volume does not say (2 MiB @ 4K blocks) |
+| `blocks_per_segment` | instance | The volume's actual segment size, read from the superblock |
 | `SIT_ENTRY_SIZE` | `72` | On-disk SIT entry size (bytes) |
 | `MAX_SIT_ENTRIES` | `65536` | Maximum segments tracked |
 

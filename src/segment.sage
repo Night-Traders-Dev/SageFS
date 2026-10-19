@@ -125,17 +125,25 @@ class SITEntry:
     ##
     ## Args:
     ##   segno: The segment number this entry represents.
-    proc init(self, segno: Int):
+    ## blocks_per_segment is the superblock's segment size. The serialized
+    ## bitmap is fixed at 512 bits, but a volume whose segments are smaller than
+    ## that uses only the first blocks_per_segment bits -- silently assuming 512
+    ## made the manager believe the main area was larger than the volume and
+    ## hand out blocks past its end.
+    proc init(self, segno: Int, blocks_per_segment: Int = -1):
+        if blocks_per_segment < 0:
+            blocks_per_segment = BLOCKS_PER_SEGMENT
         self.segno = segno
         self.valid_blocks = 0
         self.seg_type = 0
         self.mtime = 0
         self.age = 0
+        self.blocks_per_segment = blocks_per_segment
 
         # Initialize the validity bitmap — all blocks start as free (0).
         # Using an array of ints for per-block O(1) access.
         self.valid_bitmap = []
-        for i in range(BLOCKS_PER_SEGMENT):
+        for i in range(blocks_per_segment):
             push(self.valid_bitmap, 0)
 
     ## Mark a block within this segment as valid (contains live data).
@@ -148,8 +156,8 @@ class SITEntry:
     ##   Error if block_offset is out of range.
     ##   Silently ignores if block is already valid (idempotent).
     proc mark_valid(self, block_offset: Int):
-        if block_offset < 0 or block_offset >= BLOCKS_PER_SEGMENT:
-            raise "SITEntry.mark_valid: block_offset " + str(block_offset) + " out of range [0, " + str(BLOCKS_PER_SEGMENT - 1) + "] for segment " + str(self.segno)
+        if block_offset < 0 or block_offset >= self.blocks_per_segment:
+            raise "SITEntry.mark_valid: block_offset " + str(block_offset) + " out of range [0, " + str(self.blocks_per_segment - 1) + "] for segment " + str(self.segno)
 
         # Only increment count if transitioning from invalid to valid
         if self.valid_bitmap[block_offset] == 0:
@@ -166,8 +174,8 @@ class SITEntry:
     ##   Error if block_offset is out of range.
     ##   Silently ignores if block is already invalid (idempotent).
     proc mark_invalid(self, block_offset: Int):
-        if block_offset < 0 or block_offset >= BLOCKS_PER_SEGMENT:
-            raise "SITEntry.mark_invalid: block_offset " + str(block_offset) + " out of range [0, " + str(BLOCKS_PER_SEGMENT - 1) + "] for segment " + str(self.segno)
+        if block_offset < 0 or block_offset >= self.blocks_per_segment:
+            raise "SITEntry.mark_invalid: block_offset " + str(block_offset) + " out of range [0, " + str(self.blocks_per_segment - 1) + "] for segment " + str(self.segno)
 
         # Only decrement count if transitioning from valid to invalid
         if self.valid_bitmap[block_offset] == 1:
@@ -185,7 +193,7 @@ class SITEntry:
     ## Raises:
     ##   Error if block_offset is out of range.
     proc is_valid(self, block_offset: Int) -> Bool:
-        if block_offset < 0 or block_offset >= BLOCKS_PER_SEGMENT:
+        if block_offset < 0 or block_offset >= self.blocks_per_segment:
             raise "SITEntry.is_valid: block_offset " + str(block_offset) + " out of range for segment " + str(self.segno)
         return self.valid_bitmap[block_offset] == 1
 
@@ -194,7 +202,7 @@ class SITEntry:
     ## Returns:
     ##   true if valid_blocks == BLOCKS_PER_SEGMENT.
     proc is_full(self) -> Bool:
-        return self.valid_blocks == BLOCKS_PER_SEGMENT
+        return self.valid_blocks == self.blocks_per_segment
 
     ## Check whether this segment has no valid blocks (completely free).
     ##
@@ -209,7 +217,7 @@ class SITEntry:
     ##   Integer percentage 0-100 representing the fraction of valid blocks.
     ##   Uses integer arithmetic: (valid_blocks * 100) / BLOCKS_PER_SEGMENT.
     proc utilization(self) -> Int:
-        return int((self.valid_blocks * 100) / BLOCKS_PER_SEGMENT)
+        return int((self.valid_blocks * 100) / self.blocks_per_segment)
 
     ## Find the first free (invalid) block offset within this segment.
     ## Used by the allocator to find the next writable position.
@@ -221,7 +229,7 @@ class SITEntry:
         # Linear scan — acceptable for 512-entry bitmap.
         # In a production kernel module this would use __builtin_ctz on
         # packed 64-bit words for O(1) per-word scanning.
-        for i in range(BLOCKS_PER_SEGMENT):
+        for i in range(self.blocks_per_segment):
             if self.valid_bitmap[i] == 0:
                 return i
         return -1
@@ -265,7 +273,7 @@ class SITEntry:
             let packed_byte = 0
             for bit_idx in range(8):
                 let bitmap_idx = byte_idx * 8 + bit_idx
-                if bitmap_idx < BLOCKS_PER_SEGMENT:
+                if bitmap_idx < self.blocks_per_segment:
                     if self.valid_bitmap[bitmap_idx] == 1:
                         packed_byte = packed_byte | (1 << bit_idx)
             bytes_set(buf, 8 + byte_idx, packed_byte)
@@ -291,7 +299,7 @@ class SITEntry:
         self.segno = bytes_get(data, 0) | (bytes_get(data, 1) << 8) | (bytes_get(data, 2) << 16) | (bytes_get(data, 3) << 24)
         ## Clear first, so a short bitmap cannot leave stale bits behind.
         var i: Int = 0
-        while i < BLOCKS_PER_SEGMENT:
+        while i < self.blocks_per_segment:
             self.valid_bitmap[i] = 0
             i = i + 1
         var count: Int = 0
@@ -301,7 +309,7 @@ class SITEntry:
             var bit_idx: Int = 0
             while bit_idx < 8:
                 let bitmap_idx = byte_idx * 8 + bit_idx
-                if bitmap_idx < BLOCKS_PER_SEGMENT:
+                if bitmap_idx < self.blocks_per_segment:
                     if (packed & (1 << bit_idx)) != 0:
                         self.valid_bitmap[bitmap_idx] = 1
                         count = count + 1
@@ -373,21 +381,30 @@ class SegmentManager:
     ##
     ## Raises:
     ##   Error if total_segments exceeds MAX_SIT_ENTRIES or is non-positive.
-    proc init(self, total_segments: Int, block_size: Int, main_start_blk: Int):
+    proc init(self, total_segments: Int, block_size: Int, main_start_blk: Int,
+              blocks_per_segment: Int = -1):
+        if blocks_per_segment < 0:
+            blocks_per_segment = BLOCKS_PER_SEGMENT
         if total_segments <= 0:
             raise "SegmentManager: total_segments must be positive, got " + str(total_segments)
         if total_segments > MAX_SIT_ENTRIES:
             raise "SegmentManager: total_segments " + str(total_segments) + " exceeds MAX_SIT_ENTRIES " + str(MAX_SIT_ENTRIES)
+        ## The SIT bitmap is 512 bits, so a segment can never be larger than
+        ## that. Smaller is fine and is what the superblock's segment_size says;
+        ## the manager must use it, because total_segments is derived from the
+        ## same number and the two have to describe the same physical area.
+        if blocks_per_segment <= 0 or blocks_per_segment > BLOCKS_PER_SEGMENT:
+            raise "SegmentManager: blocks_per_segment must be in 1.." + str(BLOCKS_PER_SEGMENT) + ", got " + str(blocks_per_segment)
 
         self.total_segments = total_segments
-        self.blocks_per_segment = BLOCKS_PER_SEGMENT
+        self.blocks_per_segment = blocks_per_segment
         self.block_size = block_size
         self.main_start_blk = main_start_blk
 
         # Initialize SIT entries — one per segment
         self.sit_entries = []
         for i in range(total_segments):
-            let entry = SITEntry(i)
+            let entry = SITEntry(i, blocks_per_segment)
             push(self.sit_entries, entry)
 
         # All segments start free
@@ -648,7 +665,7 @@ class SegmentManager:
         let entry = self.sit_entries[segno]
 
         # Clear all valid bits and reset the count
-        for i in range(BLOCKS_PER_SEGMENT):
+        for i in range(self.blocks_per_segment):
             entry.valid_bitmap[i] = 0
         entry.valid_blocks = 0
 
@@ -712,10 +729,10 @@ class SegmentManager:
     proc get_physical_block(self, segno: Int, block_offset: Int) -> Int:
         if segno < 0 or segno >= self.total_segments:
             raise "SegmentManager.get_physical_block: segno " + str(segno) + " out of range"
-        if block_offset < 0 or block_offset >= BLOCKS_PER_SEGMENT:
-            raise "SegmentManager.get_physical_block: block_offset " + str(block_offset) + " out of range"
+        if block_offset < 0 or block_offset >= self.blocks_per_segment:
+            raise "SegmentManager.get_physical_block: block_offset " + str(block_offset) + " out of range [0, " + str(self.blocks_per_segment - 1) + "]"
 
-        return self.main_start_blk + (segno * BLOCKS_PER_SEGMENT) + block_offset
+        return self.main_start_blk + (segno * self.blocks_per_segment) + block_offset
 
     ## Return the number of free (completely empty) segments.
     ##
@@ -736,7 +753,7 @@ class SegmentManager:
         var count = 0
         for i in range(self.total_segments):
             let entry = self.sit_entries[i]
-            if entry.valid_blocks > 0 and entry.valid_blocks < BLOCKS_PER_SEGMENT:
+            if entry.valid_blocks > 0 and entry.valid_blocks < self.blocks_per_segment:
                 count = count + 1
         return count
 
@@ -754,14 +771,14 @@ class SegmentManager:
     ##   Segment number of the best victim, or -1 if no candidates exist.
     proc get_victim_greedy(self) -> Int:
         let best_segno = -1
-        let best_valid = BLOCKS_PER_SEGMENT + 1  # Sentinel: higher than any real value
+        let best_valid = self.blocks_per_segment + 1  # Sentinel: higher than any real value
 
         for i in range(self.total_segments):
             let entry = self.sit_entries[i]
             # Candidate must have some valid blocks (not empty) and not be full.
             # Empty segments are already in the free list — no GC needed.
             # We also skip current active segments to avoid conflicts.
-            if entry.valid_blocks > 0 and entry.valid_blocks < BLOCKS_PER_SEGMENT:
+            if entry.valid_blocks > 0 and entry.valid_blocks < self.blocks_per_segment:
                 # Skip segments that are currently active log heads
                 let is_current = false
                 let type_keys = dict_keys(self.current_segments)
@@ -806,7 +823,7 @@ class SegmentManager:
         for i in range(self.total_segments):
             let entry = self.sit_entries[i]
             # Same candidate criteria as greedy
-            if entry.valid_blocks > 0 and entry.valid_blocks < BLOCKS_PER_SEGMENT:
+            if entry.valid_blocks > 0 and entry.valid_blocks < self.blocks_per_segment:
                 # Skip currently active segments
                 let is_current = false
                 let type_keys = dict_keys(self.current_segments)
@@ -905,12 +922,12 @@ class SegmentManager:
                 if dict_has(type_counts, type_name):
                     type_counts[type_name] = type_counts[type_name] + 1
 
-                if entry.valid_blocks < BLOCKS_PER_SEGMENT:
+                if entry.valid_blocks < self.blocks_per_segment:
                     dirty_count = dirty_count + 1
                 else:
                     full_count = full_count + 1
 
-        let total_blocks = self.total_segments * BLOCKS_PER_SEGMENT
+        let total_blocks = self.total_segments * self.blocks_per_segment
         let utilization_pct = 0
         if total_blocks > 0:
             utilization_pct = int((total_valid * 100) / total_blocks)
