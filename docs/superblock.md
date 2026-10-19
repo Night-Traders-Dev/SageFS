@@ -43,6 +43,7 @@ Two superblock copies (primary at offset 0, mirror at offset 4096) allow recover
 | `FEATURE_RAID` | `0x0020` | Integrated RAID |
 | `FEATURE_INLINE_DATA` | `0x0040` | Inline small-file data |
 | `FEATURE_XATTR` | `0x0080` | Extended attributes |
+| `FEATURE_SEGMENT_META` | `0x0100` | Segment type table persisted in the SSA region |
 
 ### Algorithm & State Identifiers
 

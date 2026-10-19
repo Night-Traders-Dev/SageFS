@@ -174,6 +174,10 @@ mkfs.format_device(gc_dev, {"device": gc_dev, "size_mb": 64, "label": "ReclaimGC
                             "force": true, "check": false})
 let fgc: vfs.VFS = vfs.VFS(gc_dev)
 check("gc image mounts", fgc.mount(), true)
+## A freshly formatted volume has no persisted type table yet, but it also has
+## no live blocks, so the default types are accurate and GC may run before the
+## first unmount writes the table.
+check("a fresh volume trusts its segment types", fgc.seg_meta_known, true)
 let gc_last: Int = fgc.segment.get_physical_block(fgc.segment.total_segments - 1,
                                                   fgc.segment.blocks_per_segment - 1)
 check("the segment map ends inside the volume", gc_last < fgc.sb.total_blocks, true)
@@ -237,9 +241,40 @@ let s2_now: Bytes = read_back(fgc, "/gc_s2.bin")
 check("editing one holder did not corrupt the other", bytes_get(s2_now, 0), 123)
 check("the edited file holds the edit", bytes_get(read_back(fgc, "/gc_s1.bin"), 0), 77)
 
+## Segment types live only in the SSA region. SIT has no room for them, and
+## defaulting every entry back to data_hot on mount made a node segment look
+## like file data: GC would relocate B+-tree nodes and fsck would call them
+## orphaned blocks. Find a real node segment to check across the remount.
+var node_seg: Int = -1
+var node_type: Int = -1
+var nsi: Int = 0
+while nsi < fgc.segment.total_segments:
+    let ne = fgc.segment.get_entry(nsi)
+    if ne.valid_blocks > 0 and ne.seg_type >= 3:
+        node_seg = nsi
+        node_type = ne.seg_type
+        break
+    nsi = nsi + 1
+check("a live node segment exists", node_seg >= 0, true)
+
 check("unmount", fgc.unmount(), true)
 let fgc2: vfs.VFS = vfs.VFS(gc_dev)
 check("remount", fgc2.mount(), true)
+check("the segment type table was restored", fgc2.segment.seg_meta_loaded, true)
+check("so the volume trusts segment types", fgc2.seg_meta_known, true)
+check("and the node segment keeps its type",
+      fgc2.segment.get_entry(node_seg).seg_type, node_type)
+check("a node segment is refused after a remount", fgc2.gc.do_gc(node_seg), false)
+var data_seg: Int = -1
+var dsi: Int = 0
+while dsi < fgc2.segment.total_segments:
+    let de = fgc2.segment.get_entry(dsi)
+    if de.valid_blocks > 0 and de.seg_type <= 2:
+        data_seg = dsi
+        break
+    dsi = dsi + 1
+check("a live data segment exists", data_seg >= 0, true)
+check("a data segment still relocates after a remount", fgc2.gc.do_gc(data_seg), true)
 check("relocated data survives a remount",
       checksum.sha256(read_back(fgc2, "/gc_a.bin")), a_hash)
 check("as does the file whose segment was reclaimed last",

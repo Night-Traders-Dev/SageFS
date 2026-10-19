@@ -30,6 +30,15 @@ let SIT_ENTRY_SIZE: Int = 72
 ## At 2MB per segment, 65536 segments = 128 GiB maximum volume size.
 let MAX_SIT_ENTRIES: Int = 65536
 
+## The segment summary area starts with this many bytes of marker, followed by
+## one segment type byte per segment. The SIT entry is full (4-byte segno,
+## 4-byte valid count, 64-byte bitmap), and seg_type used to exist only in
+## memory -- so a remount typed every segment data_hot, including node segments,
+## which made GC relocate B+-tree nodes and made fsck report their blocks as
+## unowned file data. The SSA region was already reserved for per-segment
+## summaries and was unused. The marker is the ASCII bytes "SZSEGTYP".
+let SEG_META_HEADER: Int = 8
+
 # ---------------------------------------------------------------------------
 # Segment Type Enum
 # ---------------------------------------------------------------------------
@@ -400,6 +409,10 @@ class SegmentManager:
         self.blocks_per_segment = blocks_per_segment
         self.block_size = block_size
         self.main_start_blk = main_start_blk
+        ## Whether load_seg_meta() found the persisted type table. GC and fsck
+        ## refuse to infer data ownership when this is false: without the table a
+        ## node segment is indistinguishable from a data segment.
+        self.seg_meta_loaded = false
 
         # Initialize SIT entries — one per segment
         self.sit_entries = []
@@ -533,6 +546,101 @@ class SegmentManager:
             written = written + 1
             segno = segno + 1
         return written
+
+    ## Whether the saved type byte table starts with the expected magic.
+    proc _seg_meta_magic_ok(self, buf: Bytes) -> Bool:
+        if bytes_len(buf) < SEG_META_HEADER:
+            return false
+        let expected = [83, 90, 83, 69, 71, 84, 89, 80]
+        var i = 0
+        while i < SEG_META_HEADER:
+            if int(bytes_get(buf, i)) != expected[i]:
+                return false
+            i = i + 1
+        return true
+
+    ## Write the per-segment type table into the segment summary area.
+    ##
+    ## The SIT carries validity and nothing else about a segment. `seg_type`
+    ## decides which log head allocates there and, more importantly, whether GC
+    ## is allowed to relocate it: node segments hold B+-tree nodes addressed by
+    ## physical pointer, and copying those bytes while leaving the parent
+    ## pointing at the old location destroys the tree. A remount used to default
+    ## every entry to data_hot, so that distinction vanished -- and fsck then
+    ## reported inode-tree nodes as orphaned data blocks.
+    ##
+    ## SSA already reserves at least one block per main-area segment, so the
+    ## table is one marker byte string plus one type byte per segment. It is
+    ## written after save_sit() on unmount, when no further allocation happens.
+    proc save_seg_meta(self, image: Bytes, ssa_start_blk: Int, region_blocks: Int,
+                       block_size: Int, path: String = "") -> Int:
+        if ssa_start_blk <= 0 or region_blocks <= 0 or block_size <= 0:
+            return 0
+        let total = self.total_segments
+        if SEG_META_HEADER + total > region_blocks * block_size:
+            return 0
+        let base = ssa_start_blk * block_size
+        if base < 0:
+            return 0
+        let magic = [83, 90, 83, 69, 71, 84, 89, 80]
+        var header: Bytes = bytes(SEG_META_HEADER)
+        var i = 0
+        while i < SEG_META_HEADER:
+            bytes_set(header, i, magic[i])
+            i = i + 1
+        var types: Bytes = bytes(total)
+        var segno = 0
+        while segno < total:
+            bytes_set(types, segno, self.sit_entries[segno].seg_type)
+            segno = segno + 1
+        if base + SEG_META_HEADER + total <= bytes_len(image):
+            bytes_copy_range(image, base, header, 0, SEG_META_HEADER)
+            bytes_copy_range(image, base + SEG_META_HEADER, types, 0, total)
+        elif path != "":
+            fileio.write_at(path, base, header)
+            fileio.write_at(path, base + SEG_META_HEADER, types)
+        else:
+            return 0
+        return total
+
+    ## Restore the per-segment type table written by save_seg_meta().
+    ##
+    ## Returns false when the marker is absent, which is how volumes formatted
+    ## before the table existed are recognised. Callers must treat that as "types
+    ## unknown" rather than "everything is data_hot": the latter is what made GC
+    ## and fsck unsafe after a remount.
+    proc load_seg_meta(self, image: Bytes, ssa_start_blk: Int, region_blocks: Int,
+                       block_size: Int, path: String = "") -> Bool:
+        if ssa_start_blk <= 0 or region_blocks <= 0 or block_size <= 0:
+            return false
+        let total = self.total_segments
+        if SEG_META_HEADER + total > region_blocks * block_size:
+            return false
+        let base = ssa_start_blk * block_size
+        if base < 0:
+            return false
+        var header: Bytes = bytes(SEG_META_HEADER)
+        var types: Bytes = bytes(total)
+        if base + SEG_META_HEADER + total <= bytes_len(image):
+            bytes_copy_range(header, 0, image, base, SEG_META_HEADER)
+            bytes_copy_range(types, 0, image, base + SEG_META_HEADER, total)
+        elif path != "":
+            header = fileio.read_at(path, base, SEG_META_HEADER)
+            types = fileio.read_at(path, base + SEG_META_HEADER, total)
+            if bytes_len(header) < SEG_META_HEADER or bytes_len(types) < total:
+                return false
+        else:
+            return false
+        if not self._seg_meta_magic_ok(header):
+            return false
+        var segno = 0
+        while segno < total:
+            let t = int(bytes_get(types, segno))
+            if t >= 0 and t <= 5:
+                self.sit_entries[segno].seg_type = t
+            segno = segno + 1
+        self.seg_meta_loaded = true
+        return true
 
     proc get_entry(self, segno: Int) -> SITEntry:
         if segno < 0 or segno >= self.total_segments:

@@ -167,7 +167,7 @@ proc format_device(dev: String, opts: Dict) -> Bool:
         print "error: " + dev + " already exists (use --force to overwrite)"
         return false
 
-    let sb = superblock.create_superblock(total_blocks, opts["label"], block_size, segment_size, {"checksum_algo": superblock.CHECKSUM_CRC32C})
+    let sb = superblock.create_superblock(total_blocks, opts["label"], block_size, segment_size, {"checksum_algo": superblock.CHECKSUM_CRC32C, "features": superblock.FEATURE_SEGMENT_META})
     ## Region sits immediately above the allocatable range.
     sb.csum_start_blk = total_blocks
     sb.csum_block_count = csum_blocks

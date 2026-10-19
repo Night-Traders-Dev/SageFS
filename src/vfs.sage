@@ -127,6 +127,11 @@ class VFS:
         ## segment manager this mount, and how many entries came back.
         self.sit_loaded = false
         self.sit_entries_loaded = 0
+        ## Whether the segment type table was restored this mount. GC and fsck
+        ## must not guess ownership when it was not: without the table every
+        ## segment defaults to data_hot after a remount, including node segments,
+        ## whose B+-tree nodes are addressed by physical pointer.
+        self.seg_meta_known = false
         ## Whether the "directory no longer fits inline" warning has been printed,
         ## so a large directory reports once rather than on every save.
         self.dir_overflow_reported = false
@@ -649,6 +654,25 @@ class VFS:
                 used = used + self.segment.sit_entries[seg].valid_blocks
                 seg = seg + 1
             self.allocator.allocated_blocks = used
+
+        ## Restore per-segment types. Without this every entry came back at its
+        ## default data_hot, so node segments were indistinguishable from file
+        ## data after a remount: GC would relocate B+-tree nodes as though the
+        ## parent pointers could be rewritten, and fsck counted their blocks as
+        ## orphaned file data.
+        if self.sb.has_feature(superblock.FEATURE_SEGMENT_META) and self.segment != nil:
+            let ssa_start_meta = self.sb.ssa_start_blk
+            let ssa_region_meta = self.sb.main_start_blk - ssa_start_meta
+            var meta_ok = self.segment.load_seg_meta(self.image_buf, ssa_start_meta,
+                                                     ssa_region_meta, bs, self.image_path)
+            if not meta_ok and self.allocator.allocated_blocks == 0:
+                ## Freshly formatted volume: the marker is written by the first
+                ## unmount. With no live blocks every segment really is free, and
+                ## whatever gets allocated this session is typed in memory as it
+                ## happens, so in-session GC is safe.
+                meta_ok = true
+                self.segment.seg_meta_loaded = true
+            self.seg_meta_known = meta_ok
 
         if self.inode == nil:
             self.inode = inode_module.InodeManager(self.nat)
@@ -1245,6 +1269,20 @@ class VFS:
                 print("SageFS: segment validity table could not be written; the next mount may " +
                       "reuse blocks this session allocated.")
 
+            ## Segment types go next to the validity bitmap. They are what lets
+            ## the next mount tell a node segment from a data segment; without
+            ## them GC would relocate tree nodes and fsck would report them as
+            ## orphaned blocks.
+            if self.sb.has_feature(superblock.FEATURE_SEGMENT_META) and self.seg_meta_known:
+                let ssa_start_meta = self.sb.ssa_start_blk
+                let ssa_region_meta = self.sb.main_start_blk - ssa_start_meta
+                let meta_written = self.segment.save_seg_meta(self.image_buf, ssa_start_meta,
+                                                              ssa_region_meta, bs_u,
+                                                              self.image_path)
+                if meta_written == 0:
+                    print("SageFS: segment type table could not be written; the next mount " +
+                          "will refuse to relocate segments or check for orphaned blocks.")
+
         let sb_bytes = self.sb.serialize()
         let bs = self._init_block_size()
         var i = 0
@@ -1646,20 +1684,27 @@ class VFS:
         ## growing re-spills on every save, and without this it accumulated a
         ## second set at the same offsets, which wins because the read path lays
         ## results out by file offset. A no-op for a file, which has none yet.
+        ##
+        ## The old blocks are collected before the map is deleted and released
+        ## after the new map exists. Deleting the records alone left every
+        ## previous version of the listing marked valid in the SIT, which is
+        ## invisible until something audits the segment bitmaps.
+        var old_blocks: Dict = {}
         if self.extent != nil:
+            old_blocks = self._block_set_in(ino, 0, 0x7FFFFFFF)
             self.extent._delete_extents(ino)
         let total: Int = bytes_len(content)
-        if total <= 0:
-            return true
         let bs = self._init_block_size()
         var placed: Int = 0
+        var ok: Bool = true
         while placed < total:
-            let chunk_len: Int = bs
+            var chunk_len: Int = bs
             if total - placed < bs:
                 chunk_len = total - placed
             let alloc_info = self._alloc_block_addr("warm")
             if alloc_info == nil:
-                return false
+                ok = false
+                break
             let phys_blk: Int = alloc_info["physical_blk"]
             var chunk: Bytes = bytes(chunk_len)
             var c: Int = 0
@@ -1669,7 +1714,13 @@ class VFS:
             self._write_block(phys_blk, chunk)
             self.extent.insert_extent(ino, placed, phys_blk, chunk_len)
             placed = placed + chunk_len
-        return true
+        if self.extent != nil:
+            let keep: Dict = self._block_set_in(ino, 0, 0x7FFFFFFF)
+            let others: Dict = self._block_set_excluding(ino)
+            for key in dict_keys(others):
+                keep[key] = true
+            self._free_unused(old_blocks, keep)
+        return ok
 
     proc write(self, fd: Int, data: Bytes) -> Int:
         if fd < 0 or fd >= len(self.fds) or self.fds[fd] == nil:

@@ -115,6 +115,15 @@ let FEATURE_INLINE_DATA: Int = 0x0040
 ## Extended attributes
 let FEATURE_XATTR: Int = 0x0080
 
+## Per-segment type metadata persisted in the segment summary area.
+##
+## The SIT entry has no room for seg_type, and it used to live only in memory,
+## so every segment came back data_hot after a remount. Node segments were then
+## indistinguishable from data segments: GC could relocate B+-tree nodes as if
+## they were file blocks, and fsck saw their contents as orphaned data. The SSA
+## region was reserved for exactly this and is written by unmount.
+let FEATURE_SEGMENT_META: Int = 0x0100
+
 # ---------------------------------------------------------------------------
 # Algorithm selectors
 # ---------------------------------------------------------------------------

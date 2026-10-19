@@ -45,6 +45,7 @@ let ISSUE_SIT_COUNT: Int = 4          # SIT valid count != bitmap popcount
 let ISSUE_ORPHAN_INODE: Int = 5       # inode not reachable from root
 let ISSUE_LINK_COUNT: Int = 6         # inode nlink != observed references
 let ISSUE_BLOCK_CHECKSUM: Int = 7     # data/metadata block checksum mismatch
+let ISSUE_ORPHAN_BLOCK: Int = 8       # SIT marks a data block valid but no extent names it
 
 # ===========================================================================
 # FsckIssue
@@ -160,6 +161,7 @@ class Fsck:
         self.check_superblock(report)
         self.check_nat_sit(report)
         self.check_sit_counts(report)
+        self.check_orphan_blocks(report)
         self.check_inode_tree(report)
         return report
 
@@ -251,6 +253,58 @@ class Fsck:
                     entry.valid_blocks = actual
                     iss.repaired = true
                 report.add(iss)
+
+    # -----------------------------------------------------------------------
+    # 4b. Data blocks with no owner
+    # -----------------------------------------------------------------------
+
+    ## Every valid block in a data segment should be named by some inode's
+    ## extent map. One that is not is space the allocator will never hand out and
+    ## no read will ever reach -- exactly what truncate/punch_hole/unlink used to
+    ## leave behind, and what GC's "leaked" path reclaims.
+    ##
+    ## Node segments are out of scope: their blocks are B+-tree nodes and are not
+    ## described by extents. Only a mounted VFS can answer the question, so a
+    ## checker built without a reader skips it.
+    proc check_orphan_blocks(self, report: FsckReport):
+        if self.sit == nil or self.inodes == nil or self.reader == nil:
+            return
+        ## The scan only knows which blocks belong to file data because segment
+        ## types say so. Without the persisted type table, a node segment loads
+        ## as data_hot and its B+-tree nodes look exactly like leaked file
+        ## blocks. Refusing beats reporting hundreds of false orphans on every
+        ## volume written before the table existed.
+        if not self.reader.seg_meta_known:
+            return
+        let bs: Int = self.reader._init_block_size()
+        if bs <= 0:
+            return
+        var referenced: Dict[Int, Bool] = {}
+        for ino in self.inodes.list_inodes():
+            for ext in self.reader.extent._collect_extents(ino):
+                var k: Int = 0
+                let n: Int = int((ext.length + bs - 1) / bs)
+                while k < n:
+                    referenced[ext.block_addr + k] = true
+                    k = k + 1
+        for segno in self.sit.get_segments_by_type("all"):
+            let entry: Any = self.sit.get_entry(segno)
+            if entry == nil:
+                continue
+            if entry.seg_type < 0 or entry.seg_type > 2:
+                continue
+            var off: Int = 0
+            while off < self.sit.blocks_per_segment:
+                if entry.is_valid(off):
+                    let blk: Int = self.sit.get_physical_block(segno, off)
+                    if not dict_has(referenced, blk):
+                        let iss: FsckIssue = FsckIssue(ISSUE_ORPHAN_BLOCK, SEV_WARN, blk,
+                            "block in data segment " + str(segno) + " is marked valid but no extent names it")
+                        if self.repair:
+                            self.sit.invalidate_block(segno, off)
+                            iss.repaired = true
+                        report.add(iss)
+                off = off + 1
 
     # -----------------------------------------------------------------------
     # 5. Directory tree walk — orphans & link counts

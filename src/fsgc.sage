@@ -62,6 +62,12 @@ class GarbageCollector:
                 ## find the owners of the blocks, so refuse as before.
                 self.segments_refused = self.segments_refused + 1
                 return false
+            if not self.vfs.seg_meta_known:
+                ## Without the persisted type table every entry looks data_hot,
+                ## and a node segment relocated as file data leaves the B+-tree
+                ## parent pointing at a freed block.
+                self.segments_refused = self.segments_refused + 1
+                return false
             let type_name: String = seg_module.seg_type_to_string(entry.seg_type)
             if type_name != "data_hot" and type_name != "data_warm" and type_name != "data_cold":
                 ## Node-segment blocks are B+-tree nodes addressed by physical

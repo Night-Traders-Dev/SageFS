@@ -11,12 +11,26 @@ Performs an offline, read-mostly consistency check of a SageFS volume by cross-r
 | # | Check | Issue code | Severity |
 |---|-------|-----------|----------|
 | 1 | Superblock validity & self-checksum | `ISSUE_SB_CHECKSUM` | FATAL |
-| 2 | Every referenced nid resolves to a NAT entry | `ISSUE_DANGLING_NID` | ERROR |
+| 2 | A directory entry references a missing inode | `ISSUE_DANGLING_NID` | ERROR |
 | 3 | Alive NAT entries point at blocks the SIT marks valid | `ISSUE_NAT_SIT_MISMATCH` | ERROR |
 | 4 | SIT valid-block counts match the actual bitmaps | `ISSUE_SIT_COUNT` | WARN |
+| 4b | A valid block in a data segment is named by no inode extent | `ISSUE_ORPHAN_BLOCK` | WARN |
 | 5 | Directory tree walk: reachability (orphans) | `ISSUE_ORPHAN_INODE` | WARN |
 | 5 | Link counts match observed directory references | `ISSUE_LINK_COUNT` | ERROR |
 | 6 | Per-block checksum verification (if a `ChecksumTree` is supplied) | `ISSUE_BLOCK_CHECKSUM` | ERROR |
+
+The orphan-block scan (4b) only inspects segments typed as data, so it needs
+the persisted segment type table (see [segment.md](segment.md)). On a volume
+predating that table every segment would load as `data_hot`, and inode-tree
+nodes would be reported as leaked file blocks; fsck skips the check there
+rather than emit false positives.
+
+Two NAT checks have narrower reach than their names suggest. The NAT is not
+persisted, and the offline entry point mounts a fresh one, so check 3 has no
+live entries to examine on a normal fsck run; it is meaningful when `Fsck` is
+constructed with a populated NAT. Check 2's code name comes from its original
+intent, but the current walk raises it for a directory entry naming an inode
+that does not exist.
 
 ## Structures
 
@@ -46,12 +60,13 @@ The checker itself. Managers are injected so it can run against a mounted image 
 | `check_superblock(report)` | Superblock checksum |
 | `check_nat_sit(report)` | NAT ↔ SIT agreement |
 | `check_sit_counts(report)` | SIT count vs. bitmap popcount |
+| `check_orphan_blocks(report)` | Valid data-segment bits named by no extent |
 | `check_inode_tree(report)` | Tree walk, orphans, link counts |
 | `walk(ino, reachable, report)` | Depth-first reference counting (cycle-guarded) |
 
 ## Repair Policy
 
-With `repair=true`, fsck applies only safe fixes: recompute SIT valid counts, re-mark blocks valid to match live NAT entries, clear unreachable orphan inodes, and correct link counts to observed references. The superblock checksum is recomputed. Structural corruption beyond these is reported but left for a human or a higher-tier (RAID repair-on-read) recovery path.
+With `repair=true`, fsck applies only safe fixes: recompute SIT valid counts, re-mark blocks valid to match live NAT entries, invalidate orphan-block bits in data segments, clear unreachable orphan inodes, and correct link counts to observed references. The superblock checksum is recomputed. Structural corruption beyond these is reported but left for a human or a higher-tier (RAID repair-on-read) recovery path.
 
 ## Online Scrub (future)
 

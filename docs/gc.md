@@ -15,6 +15,12 @@ Maintains free segment availability in SageFS's log-structured layout.
   A collector that declines to run is a bug; one that deletes live data is a
   catastrophe.
 
+  The refusal depends on `seg_type`, which is persisted in the SSA type table
+  (see [segment.md](segment.md)) rather than in the full SIT entry. If a mount
+  cannot restore that table -- a volume written before the table existed -- then
+  every segment would default to `data_hot`; `do_gc` refuses live segments in
+  that state instead of relocating what may be a node segment.
+
 ### Relocation
 
 `VFS.relocate_data_segment()` does the work:

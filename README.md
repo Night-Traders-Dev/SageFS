@@ -39,7 +39,7 @@ Status markers used below:
 | ⚠️ | implemented, but not currently called by any I/O path |
 | ❌ | stubbed, simulated, or not implemented |
 
-**Tests: 52/52 files, 1711 assertions, all passing** under the bytecode VM
+**Tests: 52/52 files, 1719 assertions, all passing** under the bytecode VM
 (`./sagemake test`). A test file that asserts nothing is reported as a failure
 rather than passing silently. The C backend compiles all 33 modules, but the assertion
 suite is run on the bytecode VM only, so a native regression would not be caught
@@ -276,7 +276,7 @@ SageFS integrates Python-like readable and C-like performant SageLang to deliver
     against this implementation
   - No lock-free hot paths, no io_uring
 
-- **Development**: 52 test files, 1711 assertions, 9 CLI tools
+- **Development**: 52 test files, 1719 assertions, 9 CLI tools
 
 The binary image format uses little-endian encoding with 4 KiB blocks and 512
 blocks per segment. The B+ tree is the exception: its node magic and its keys
@@ -384,7 +384,7 @@ What is missing is a working session setup.
 ### Run Tests
 
 ```bash
-# Full test suite — 52 files, 1711 assertions
+# Full test suite — 52 files, 1719 assertions
 ./sagemake test
 
 # A single file
@@ -638,6 +638,35 @@ ones wrote past the declared volume. The manager now takes the superblock's
 segment size, and the count is `(total_blocks - main_start) / segment_size`.
 `mkfs` makes the same calculation for its 64-segment minimum, and refuses a
 `segment_size` larger than the 512-bit SIT bitmap can describe.
+
+**3e. Segment types were never persisted, so after a remount every segment
+looked like data.** The SIT entry is 72 bytes -- segment number, valid count,
+64-byte bitmap -- with no room for `seg_type`, which lived only in memory. A
+mount therefore typed every entry `data_hot`. The GC type check added above was
+reading a value that no longer meant anything after a remount, and a node
+segment chosen as a victim would have been relocated as file data: B+-tree nodes
+are addressed by physical pointer from their parent, so the copy would have been
+written while every parent kept pointing at the freed original. fsck's new
+orphan-block check surfaced the same confusion harmlessly first, reporting the
+inode-tree nodes of a healthy `test_bigdir` volume as five leaked data blocks.
+
+The segment summary area was already reserved for per-segment metadata and
+unused. Unmount now writes a magic plus one type byte per segment there, mount
+restores it, and `mkfs` sets `FEATURE_SEGMENT_META`. A volume that predates the
+table has no marker, so GC refuses to relocate live segments and fsck skips the
+orphan-block scan instead of guessing -- both would otherwise treat node
+segments as data. A freshly formatted volume has no marker either, but no live
+blocks, so its default types are accurate and in-session GC still runs; the
+first unmount writes the table. `testing/test_reclaim.sage` asserts a node
+segment keeps its type across a remount, is refused by GC, and that a data
+segment still relocates. The same investigation fixed `_migrate_inline_to_blocks`
+dropping the extents it replaced without returning their blocks: a directory
+that spills and keeps growing rewrites that listing on every save.
+
+fsck also gained the orphan-block check that found this. It builds the set of
+blocks named by inode extents and reports every valid bit in a data segment that
+no extent names; `--repair` invalidates those bits. It requires the persisted
+type table, for the reason above.
 
 **3b. Inode numbers were reused across remounts.** `next_ino` starts at 2 and is
 advanced only by `create_inode()`. Inodes restored from disk were inserted into
@@ -929,7 +958,7 @@ entry points:
 | Command | What it does |
 | --- | --- |
 | `./sagemake build` | compiles the tools into `build/` |
-| `./sagemake test` | runs all 52 test files, 1711 assertions |
+| `./sagemake test` | runs all 52 test files, 1719 assertions |
 | `build/mkfs.sagefs <image> [--size MB] [--label NAME] [--block-size N] [--segment-size N] [--force]` | format an image |
 | `build/mkfs.sagefs --check <image>` | verify the magic number |
 | `sage --runtime bytecode -I src src/mount.sage <image> <mountpoint>` | mount via FUSE |
