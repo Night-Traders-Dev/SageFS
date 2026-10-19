@@ -1529,6 +1529,15 @@ class VFS:
         ## this only after set_inline_data() has *refused* the new listing and
         ## left the previous one in place, so migrating what is on the inode would
         ## spill the old listing and discard the one just computed.
+        ## A compressed inline payload is stored encoded. Blocks hold plain bytes
+        ## and the extent read path does not decompress, so decode it here and
+        ## drop the flag. Without this the encoded stream is copied into blocks
+        ## verbatim and the file reads back as garbage of very nearly the right
+        ## length, still flagged compressed, so nothing looks wrong until the
+        ## bytes are compared.
+        if inode_obj.has_flag(inode_module.INODE_FLAG_COMPRESSED):
+            content = self._decode_inline_payload(inode_obj, content)
+            inode_obj.clear_flag(inode_module.INODE_FLAG_COMPRESSED)
         inode_obj.clear_inline_data()
         self._invalidate_content(ino)
         ## Size must be what the blocks now hold. read_inode_data() allocates its

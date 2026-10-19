@@ -145,6 +145,44 @@ check("the appended file is 1000 bytes after a remount", bytes_len(appended), 10
 check("and all zeroes", appended == zeroes(1000), true)
 check("unmount", afs2.unmount(), true)
 
+## ---- a compressed file that outgrows its inode ----
+## The inline payload of a compressed file is the *encoded* stream. When the file
+## grows past INLINE_DATA_MAX it migrates to blocks, and the migration used to
+## hand those blocks the encoded bytes verbatim -- the extent path does not
+## decompress -- while leaving the compressed flag set. The file then read back as
+## compressed garbage of very nearly the right length: same size, no error, head
+## not what was written.
+let grow_dev: String = "/tmp/sagefs_compress_grow.img"
+mk(grow_dev)
+let gfs: vfs.VFS = vfs.VFS(grow_dev)
+check("mount the growth volume", gfs.mount(), true)
+write_file(gfs, "/g.bin", zeroes(1500))
+let g_ino = gfs.resolve_path("/g.bin")
+let g_inode = gfs.inode.get_inode(g_ino)
+check("it starts compressed and inline", g_inode.has_flag(inode_module.INODE_FLAG_COMPRESSED) and g_inode.is_inline(), true)
+## 1500 + 400 > INLINE_DATA_MAX/2, so this crosses the boundary.
+let gfd: Int = gfs.open("/g.bin", vfs.O_WRONLY | vfs.O_APPEND)
+check("reopen for append", gfd >= 0, true)
+gfs.write(gfd, ones(400))
+gfs.close(gfd)
+let g_inode2 = gfs.inode.get_inode(g_ino)
+check("it is block-mapped now", g_inode2.is_inline(), false)
+check("the compressed flag is gone, because blocks hold plain bytes",
+      g_inode2.has_flag(inode_module.INODE_FLAG_COMPRESSED), false)
+let grown: Bytes = gfs.read_inode_data(g_ino)
+check("it reads back at the full length", bytes_len(grown), 1900)
+check("the migrated head is the original zeroes", bytes_len(grown) >= 1500 and bytes_get(grown, 0) == 0 and bytes_get(grown, 1499) == 0, true)
+check("the appended tail is the appended byte", bytes_get(grown, 1500), 65)
+check("unmount", gfs.unmount(), true)
+
+let gfs2: vfs.VFS = vfs.VFS(grow_dev)
+check("remount the growth volume", gfs2.mount(), true)
+let grown2: Bytes = read_file(gfs2, "/g.bin")
+check("the grown file survives a remount", bytes_len(grown2), 1900)
+check("still zeroes up to the boundary", bytes_get(grown2, 0) == 0 and bytes_get(grown2, 1499) == 0, true)
+check("and still the appended byte after it", bytes_get(grown2, 1500), 65)
+check("unmount", gfs2.unmount(), true)
+
 ## ---- mixed compressible and plain files coexist ----
 let mix_dev: String = "/tmp/sagefs_compress_mixed.img"
 mk(mix_dev)
