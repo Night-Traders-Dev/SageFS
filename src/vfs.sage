@@ -1834,7 +1834,11 @@ class VFS:
         let new_inode = self.inode.create_inode(S_IFDIR | (mode & 0xFFF), 0, 0)
         if new_inode == nil:
             return false
-        parent_dir.add_entry(name, new_inode.ino, dir_module.DT_DIR)
+        ## As in create_file(): a refused add_entry must not leave an inode behind
+        ## and must not report success for a directory that was never linked.
+        if not parent_dir.add_entry(name, new_inode.ino, dir_module.DT_DIR):
+            self.inode.delete_inode(new_inode.ino)
+            return false
         ## A directory's link count is 2 ("." plus its parent's entry) plus one
         ## per subdirectory. create_inode() sets the new directory's own nlink
         ## to 2, but nothing ever raised the *parent's* count, so every directory
@@ -1884,7 +1888,26 @@ class VFS:
         let file_inode = self.inode.create_inode(S_IFREG | 0x1A4, 0, 0)
         if file_inode == nil:
             return -1
-        parent_dir.add_entry(name, file_inode.ino, dir_module.DT_REG)
+        ## Honour add_entry()'s refusal.
+        ##
+        ## Its return value was ignored, so once a directory reached
+        ## MAX_INLINE_DENTRIES (200) every further create made an inode, handed
+        ## back a working descriptor, and dropped the name on the floor. The file
+        ## existed, wrote and read back through that descriptor, and was then
+        ## unreachable by name and absent from the listing after a remount --
+        ## accepted, never lost, and never findable.
+        ##
+        ## The inode is released rather than left behind: an orphan written to the
+        ## inode table on every unmount with nothing pointing at it is exactly what
+        ## the _dir_has_room() check above exists to prevent, and refusing here
+        ## after creating one would reintroduce it.
+        if not parent_dir.add_entry(name, file_inode.ino, dir_module.DT_REG):
+            self.inode.delete_inode(file_inode.ino)
+            if not self.dir_overflow_reported:
+                self.dir_overflow_reported = true
+                print("SageFS: directory for inode " + str(parent_ino) + " is full (" +
+                      str(dir_module.MAX_INLINE_DENTRIES) + " entries); the file was not created.")
+            return -1
         self._save_dir(parent_ino, parent_dir)
         ## Slot reuse, for the same reason as in open(): the descriptor index and
         ## the returned fd must name the same slot, so a freed slot is refilled in
