@@ -106,6 +106,86 @@ proc test_overwrite_key():
     let k2 = layer2.derive_inode_key(100, "data")
     check_str("same master key, same derived key", k1, k2)
 
+## The round-trip tests prove the cipher is self-consistent, which a repeating
+## XOR also was. These pin it to published vectors: FIPS-197 for the block
+## cipher, IEEE 1619 for XTS (including ciphertext stealing), and RFC 5869 for
+## the KDF.
+proc test_aes256_known_answer():
+    print("AES-256 known-answer (FIPS-197 C.3):")
+    let key = encrypt.hex_to_bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let pt = encrypt.hex_to_bytes("00112233445566778899aabbccddeeff")
+    let ct = encrypt.aes256_encrypt_block(key, pt)
+    check_str("block ciphertext", encrypt.bytes_to_hex(ct),
+              "8ea2b7ca516745bfeafc49904b496089")
+    let back = encrypt.aes256_decrypt_block(key, ct)
+    check_str("block round-trip", encrypt.bytes_to_hex(back),
+              "00112233445566778899aabbccddeeff")
+
+proc test_xts_known_answers():
+    print("XTS known-answers (IEEE 1619 form, OpenSSL reference):")
+    ## Explicit constants, written out in full rather than built by a loop.
+    let key = encrypt.hex_to_bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")
+    let tweak = encrypt.hex_to_bytes("000102030405060708090a0b0c0d0e0f")
+
+    let pt16 = "030a11181f262d343b424950575e656c"
+    let ct16 = "2406616232e2915fa81066724d018c92"
+    check_str("16-byte ciphertext", encrypt.bytes_to_hex(encrypt.xts_encrypt(key, encrypt.hex_to_bytes(pt16), tweak)), ct16)
+    check_str("16-byte round-trip", encrypt.bytes_to_hex(encrypt.xts_decrypt(key, encrypt.hex_to_bytes(ct16), tweak)), pt16)
+
+    let pt32 = "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc"
+    let ct32 = "2406616232e2915fa81066724d018c929ff49302a5eefd04b6b366772131f0c4"
+    check_str("32-byte ciphertext", encrypt.bytes_to_hex(encrypt.xts_encrypt(key, encrypt.hex_to_bytes(pt32), tweak)), ct32)
+    check_str("32-byte round-trip", encrypt.bytes_to_hex(encrypt.xts_decrypt(key, encrypt.hex_to_bytes(ct32), tweak)), pt32)
+
+    ## 33 bytes: one full block plus a 1-byte tail, the smallest ciphertext
+    ## stealing case.
+    let pt33 = "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3"
+    let ct33 = "2406616232e2915fa81066724d018c92aab202321ddef194be0ec9f85d24021d9f"
+    check_str("33-byte ciphertext", encrypt.bytes_to_hex(encrypt.xts_encrypt(key, encrypt.hex_to_bytes(pt33), tweak)), ct33)
+    check_str("33-byte round-trip", encrypt.bytes_to_hex(encrypt.xts_decrypt(key, encrypt.hex_to_bytes(ct33), tweak)), pt33)
+
+    let pt48 = "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c"
+    let ct48 = "2406616232e2915fa81066724d018c929ff49302a5eefd04b6b366772131f0c4b9f068835a004048512a22124ab3e6c6"
+    check_str("48-byte ciphertext", encrypt.bytes_to_hex(encrypt.xts_encrypt(key, encrypt.hex_to_bytes(pt48), tweak)), ct48)
+    check_str("48-byte round-trip", encrypt.bytes_to_hex(encrypt.xts_decrypt(key, encrypt.hex_to_bytes(ct48), tweak)), pt48)
+
+proc test_hkdf_known_answer():
+    print("HKDF-SHA256 known-answer (RFC 5869 test case 1):")
+    var ikm: Bytes = bytes()
+    var i = 0
+    while i < 22:
+        bytes_push(ikm, 11)
+        i = i + 1
+    let salt = encrypt.hex_to_bytes("000102030405060708090a0b0c")
+    let info = encrypt.hex_to_bytes("f0f1f2f3f4f5f6f7f8f9")
+    let okm = encrypt.hkdf_sha256_64(ikm, salt, info)
+    check_str("first 42 bytes of output",
+              encrypt.bytes_to_hex(okm)[0:84],
+              "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+
+proc test_tamper_detection():
+    print("ciphertext tamper changes plaintext:")
+    let layer = EncryptionLayer("tamper-key")
+    let original = bytes("block zero of the file")
+    let ct = layer.encrypt_data(original, 7)
+    var flipped: Bytes = bytes()
+    var i = 0
+    while i < bytes_len(ct):
+        if i == 6:
+            bytes_push(flipped, bytes_get(ct, i) ^ 0x01)
+        else:
+            bytes_push(flipped, bytes_get(ct, i))
+        i = i + 1
+    let dec = layer.decrypt_data(flipped, 7)
+    var same = bytes_len(dec) == bytes_len(original)
+    if same:
+        i = 0
+        while i < bytes_len(original):
+            if bytes_get(dec, i) != bytes_get(original, i):
+                same = false
+            i = i + 1
+    check_bool("flipping one ciphertext bit changed the plaintext", not same)
+
 proc main():
     print("=== SageFS Encryption Layer Tests ===")
     test_derive_key()
@@ -114,6 +194,10 @@ proc main():
     test_filename_encryption()
     test_filename_encryption_different_dir()
     test_get_stats()
+    test_aes256_known_answer()
+    test_xts_known_answers()
+    test_hkdf_known_answer()
+    test_tamper_detection()
     print("")
     print("Results: " + str(TESTS_PASSED) + "/" + str(TESTS_RUN) + " passed")
     if TESTS_PASSED == TESTS_RUN:

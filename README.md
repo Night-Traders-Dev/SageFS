@@ -39,7 +39,7 @@ Status markers used below:
 | ⚠️ | implemented, but not currently called by any I/O path |
 | ❌ | stubbed, simulated, or not implemented |
 
-**Tests: 52/52 files, 1731 assertions, all passing** under the bytecode VM
+**Tests: 52/52 files, 1743 assertions, all passing** under the bytecode VM
 (`./sagemake test`). A test file that asserts nothing is reported as a failure
 rather than passing silently. The C backend compiles all 33 modules, but the assertion
 suite is run on the bytecode VM only, so a native regression would not be caught
@@ -212,27 +212,27 @@ the module loop in `Known issues` lists the command.
 - ❌ **Reflink copies** — not implemented
 
 ### 🔐 Security
-- ❌ **AES-256-XTS / AES-256-CTS** — not implemented, and it no longer claims to
-  be. `encrypt.sage` is a repeating-key XOR stream — a Vigenere construction,
-  broken by Kasiski examination, and the per-inode key derivation does not help
-  because the keystream is still repeating. It announced itself as
-  `ENCRYPT_AES256_XTS` with filename algorithm "AES-256-CTS", so `get_stats()`
-  and the on-disk format byte reported a cipher that does not exist. The
-  identifiers now name what is implemented (`ENCRYPT_REPEATING_XOR`, value 2;
-  value 1 stays reserved so the byte is unambiguous later).
+- ✅ **AES-256-XTS** — `encrypt.sage` now implements the real cipher: AES-256
+  (FIPS-197) in XEX/XTS mode with ciphertext stealing (IEEE 1619), so a tail
+  shorter than a block round-trips exactly. Data keys are 64 bytes derived per
+  inode and purpose with HKDF-SHA256 (RFC 5869); the first half encrypts data and
+  the second encrypts the tweak, matching OpenSSL/Linux. Filenames use the same
+  construction under the directory key, hex-encoded. `testing/test_encrypt.sage`
+  pins all of it to published vectors: the FIPS-197 AES-256 block, four XTS
+  lengths from 16 to 48 bytes (the 33- and 48-byte cases exercise ciphertext
+  stealing), and RFC 5869 HKDF test case 1.
 
-  `VFS.mount()` no longer constructs an `EncryptionLayer("")` at all. It used to,
-  so that `self.encrypt` was never nil — nothing called it, so files were stored
-  in the clear, but an object sitting there with a key field made the volume look
-  encrypted to anyone reading the mount path, and a future caller reaching for it
-  would have got no confidentiality while being told it had encrypted
-  something. `self.encrypt` is now nil unless a caller passes a layer with a real
-  key, and a layer built without one refuses to pretend: it reports
-  `ENCRYPT_NONE`, because an empty master key derives an empty per-inode key and
-  would XOR every byte against zero, storing the plaintext under a format byte
-  claiming encryption.
+  The format byte is honest: `ENCRYPT_AES256_XTS` (1) for new data,
+  `ENCRYPT_REPEATING_XOR` (2) accepted only when *decrypting* legacy data, and
+  `ENCRYPT_NONE` when the layer was built with an empty master key (it prints a
+  warning rather than storing plaintext under an encrypted label). Each record
+  carries a 4-byte LE plaintext length so the zero padding of a short input is
+  stripped exactly.
 
-  Do not use any of this to protect anything.
+  Encryption is still a library, not part of the normal mount path: `VFS.mount()`
+  does not create a layer, and a caller who wants encrypted I/O passes one to
+  `VFS()`. No on-disk inode flag selects it yet, so an ordinary mount stores
+  data in the clear. That is the remaining integration gap, not the cipher.
 
 ### 🔗 Multi-Device
 - ⚠️ **RAID address mapping** — `raid.sage` computes striping geometry and parity
@@ -276,7 +276,7 @@ SageFS integrates Python-like readable and C-like performant SageLang to deliver
     against this implementation
   - No lock-free hot paths, no io_uring
 
-- **Development**: 52 test files, 1731 assertions, 9 CLI tools
+- **Development**: 52 test files, 1743 assertions, 9 CLI tools
 
 The binary image format uses little-endian encoding with 4 KiB blocks and 512
 blocks per segment. The B+ tree is the exception: its node magic and its keys
@@ -384,7 +384,7 @@ What is missing is a working session setup.
 ### Run Tests
 
 ```bash
-# Full test suite — 52 files, 1731 assertions
+# Full test suite — 52 files, 1743 assertions
 ./sagemake test
 
 # A single file
@@ -958,7 +958,7 @@ entry points:
 | Command | What it does |
 | --- | --- |
 | `./sagemake build` | compiles the tools into `build/` |
-| `./sagemake test` | runs all 52 test files, 1731 assertions |
+| `./sagemake test` | runs all 52 test files, 1743 assertions |
 | `build/mkfs.sagefs <image> [--size MB] [--label NAME] [--block-size N] [--segment-size N] [--force]` | format an image |
 | `build/mkfs.sagefs --check <image>` | verify the magic number |
 | `sage --runtime bytecode -I src src/mount.sage <image> <mountpoint>` | mount via FUSE |
