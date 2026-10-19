@@ -77,13 +77,19 @@ proc main(args: Array):
         print "  Node cache:       " + str(cache_stats["node"]["size"]) + " entries, hit_rate=" + str(cache_stats["node"]["hit_rate"]) + "%"
     if fs.aio != nil:
         print ""
-        print "--- Async I/O Engine ---"
         let aio_stats = fs.aio.get_stats()
-        print "  Total reads:      " + str(aio_stats["total_reads"])
-        print "  Total writes:     " + str(aio_stats["total_writes"])
-        print "  Bytes read:       " + str(aio_stats["bytes_read"])
-        print "  Bytes written:    " + str(aio_stats["bytes_written"])
-        print "  Pending:          " + str(aio_stats["pending"])
+        ## The engine is constructed with every filesystem but nothing in the
+        ## read/write path submits to it, so its counters are always zero. A
+        ## block of zeros reads as "quiet", not "unused"; say which.
+        if aio_stats["total_reads"] + aio_stats["total_writes"] > 0:
+            print "--- Async I/O Engine ---"
+            print "  Total reads:      " + str(aio_stats["total_reads"])
+            print "  Total writes:     " + str(aio_stats["total_writes"])
+            print "  Bytes read:       " + str(aio_stats["bytes_read"])
+            print "  Bytes written:    " + str(aio_stats["bytes_written"])
+            print "  Pending:          " + str(aio_stats["pending"])
+        else:
+            print "--- Async I/O Engine: not in the read/write path (0 requests) ---"
     if fs.compress != nil:
         print ""
         print "--- Compression Engine ---"
