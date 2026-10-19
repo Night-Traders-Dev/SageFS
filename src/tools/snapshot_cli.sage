@@ -1,49 +1,102 @@
 import sys
 import cli_args
-from snapshot import SnapshotEngine
+import vfs as vfs_module
 
-proc cmd_create(engine: SnapshotEngine, subvol: String, snap: String) -> Bool:
-    let result = engine.create_snapshot(subvol, snap, clock())
-    if result != nil:
-        print "Created snapshot '" + snap + "' for subvolume '" + subvol + "'"
-        return true
-    print "Failed: subvolume '" + subvol + "' not found"
-    return false
+## Snapshot CLI over a real image.
+##
+## This used to build a fresh, empty SnapshotEngine() on every invocation and
+## never mount a volume, so `create` could not succeed under any input: there
+## was no subvolume to snapshot. It now mounts the image, operates through the
+## VFS API, and unmounts so the records land in the reserved SSA slot.
 
-proc cmd_delete(engine: SnapshotEngine, subvol: String, snap: String) -> Bool:
-    let ok = engine.delete_snapshot(subvol, snap)
+proc usage():
+    print "Usage: snapshot_cli.sage <image> <command> [args]"
+    print "Commands:"
+    print "  create <snap>       Take a snapshot of the mounted volume"
+    print "  list                List snapshots (oldest first is not guaranteed)"
+    print "  delete <snap>       Delete a snapshot"
+    print "  diff <a> <b>        Report changed inode numbers between two snapshots"
+
+proc mounted(image_path: String) -> vfs_module.VFS:
+    let fs = vfs_module.VFS(image_path, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+    if not fs.mount():
+        print "Failed to mount image '" + image_path + "'"
+        return nil
+    return fs
+
+proc cmd_create(image_path: String, snap: String) -> Bool:
+    let fs = mounted(image_path)
+    if fs == nil:
+        return false
+    let ok = fs.create_snapshot(snap)
     if ok:
-        print "Deleted snapshot '" + snap + "' from subvolume '" + subvol + "'"
+        print "Created snapshot '" + snap + "'"
     else:
-        print "Failed: snapshot '" + snap + "' not found in subvolume '" + subvol + "'"
+        print "Failed to create snapshot '" + snap + "'"
+    fs.unmount()
     return ok
 
-proc cmd_list(engine: SnapshotEngine, subvol: String):
-    let snaps = engine.list_snapshots(subvol)
+proc cmd_list(image_path: String) -> Bool:
+    let fs = mounted(image_path)
+    if fs == nil:
+        return false
+    let snaps = fs.list_snapshots()
     if len(snaps) == 0:
-        print "No snapshots for subvolume '" + subvol + "'"
-        return
-    print "Snapshots for subvolume '" + subvol + "':"
-    for s in snaps:
-        print "  " + s.name + "  root_block=" + str(s.root_block) + "  created=" + str(s.creation_time)
+        print "No snapshots"
+    else:
+        print "Snapshots:"
+        for s in snaps:
+            var line = "  " + s.name + "  inode_root=" + str(s.inode_root)
+            line = line + "  extent_root=" + str(s.extent_root)
+            line = line + "  created=" + str(s.creation_time)
+            line = line + "  inodes=" + str(s.manifest_size())
+            print line
+    fs.unmount()
+    return true
+
+proc cmd_delete(image_path: String, snap: String) -> Bool:
+    let fs = mounted(image_path)
+    if fs == nil:
+        return false
+    let ok = fs.delete_snapshot(snap)
+    if ok:
+        print "Deleted snapshot '" + snap + "'"
+    else:
+        print "Failed: snapshot '" + snap + "' not found"
+    fs.unmount()
+    return ok
+
+proc cmd_diff(image_path: String, a: String, b: String) -> Bool:
+    let fs = mounted(image_path)
+    if fs == nil:
+        return false
+    let d = fs.diff_snapshots(a, b)
+    if len(dict_keys(d)) == 0:
+        print "Failed: one of '" + a + "' or '" + b + "' not found"
+        fs.unmount()
+        return false
+    print "Diff " + a + " -> " + b + " (" + str(d["detail"]) + ")"
+    print "  added:    " + str(d["added"])
+    print "  removed:  " + str(d["removed"])
+    print "  modified: " + str(d["modified"])
+    fs.unmount()
+    return true
 
 proc main(args: Array):
-    if len(args) < 1:
-        print "Usage: snapshot_cli.sage <command> [args]"
-        print "Commands:"
-        print "  create <subvol> <snap>   Create a snapshot"
-        print "  delete <subvol> <snap>   Delete a snapshot"
-        print "  list <subvol>            List snapshots for a subvolume"
+    if len(args) < 2:
+        usage()
         return
-    let engine = SnapshotEngine()
-    let cmd = args[0]
+    let image_path = args[0]
+    let cmd = args[1]
     if cmd == "create" and len(args) >= 3:
-        cmd_create(engine, args[1], args[2])
+        cmd_create(image_path, args[2])
+    elif cmd == "list":
+        cmd_list(image_path)
     elif cmd == "delete" and len(args) >= 3:
-        cmd_delete(engine, args[1], args[2])
-    elif cmd == "list" and len(args) >= 2:
-        cmd_list(engine, args[1])
+        cmd_delete(image_path, args[2])
+    elif cmd == "diff" and len(args) >= 4:
+        cmd_diff(image_path, args[2], args[3])
     else:
-        print "Unknown command or missing arguments"
+        usage()
 
 main(cli_args.program_args(sys.args()))

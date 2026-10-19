@@ -23,6 +23,7 @@ import cache as cache_module
 import transaction as txn_module
 import fsgc as gc_module
 import snapshot as snap_module
+import checksum
 import compress as compress_module
 import dedup as dedup_module
 import encrypt as encrypt_module
@@ -143,6 +144,13 @@ class VFS:
         ## and has not yet been rewritten into the tree. Set at mount, cleared by
         ## the first _persist_all() that gets far enough to write the tree.
         self.inode_area_migration = false
+        ## Whether snapshot records were read from the SSA this mount, and
+        ## whether we have already warned that they could not be written back.
+        self.snapshot_loaded = false
+        self.snapshot_save_warned = false
+        ## Subvolume the live volume is mapped to. A snapshot of the live tree
+        ## is recorded under this name.
+        self.snapshot_subvolume_name = "default"
 
     proc _init_block_size(self) -> Int:
         if self.sb.block_size > 0:
@@ -750,6 +758,15 @@ class VFS:
         if self.snapshot == nil:
             self.snapshot = snap_module.SnapshotEngine()
 
+        ## Snapshot records live in the SSA past the segment type table. An
+        ## absent marker just means the volume has none; a caller-injected
+        ## snapshot engine is left alone.
+        if not self.snapshot_loaded:
+            let ssa_start_snap = self.sb.ssa_start_blk
+            let ssa_region_snap = self.sb.main_start_blk - ssa_start_snap
+            self.snapshot_loaded = self.snapshot.load(self.image_buf, ssa_start_snap,
+                                                      ssa_region_snap, bs, self.image_path)
+
         if self.compress == nil:
             self.compress = compress_module.CompressionEngine()
 
@@ -1202,6 +1219,92 @@ class VFS:
         self.inode_entries_written = written
         self.inodes_removed = removed
 
+    ## -----------------------------------------------------------------
+    ## Snapshots
+    ## -----------------------------------------------------------------
+
+    ## Per-inode manifest a snapshot diff compares against: size, mode and a
+    ## CRC32C of the file's decoded content. Reading every file makes snapshot
+    ## creation O(bytes on disk); that is the price of a content-sensitive diff
+    ## because the persisted inode entries do not carry timestamps.
+    proc _snapshot_manifest(self) -> Dict:
+        var manifest: Dict = {}
+        if self.inode == nil:
+            return manifest
+        for ino in self.inode.list_inodes():
+            let obj = self.inode.get_inode(ino)
+            if obj == nil:
+                continue
+            var crc: Int = 0
+            let data: Bytes = self.read_inode_data(ino)
+            if bytes_len(data) > 0:
+                crc = checksum.crc32c(data)
+            manifest[str(ino)] = str(obj.size) + ":" + str(obj.mode) + ":" + str(crc)
+        return manifest
+
+    proc _save_snapshot_manifest(self):
+        if self.snapshot == nil:
+            return
+        ## Nothing to persist until a snapshot has been taken or records were
+        ## loaded from disk; an ordinary mount should not write the slot.
+        if not self.snapshot_loaded and not self.snapshot.has_snapshots():
+            return
+        let bs = self._init_block_size()
+        let ssa_start = self.sb.ssa_start_blk
+        let region = self.sb.main_start_blk - ssa_start
+        let wrote = self.snapshot.save(self.image_buf, ssa_start, region, bs, self.image_path)
+        if wrote == 0 and self.snapshot.has_snapshots() and not self.snapshot_save_warned:
+            self.snapshot_save_warned = true
+            print("SageFS: snapshot records do not fit the reserved area; " +
+                  "they exist only for this mount.")
+
+    proc create_snapshot_at(self, name: String, when: Int) -> Bool:
+        if self.snapshot == nil or name == "":
+            return false
+        ## Flush dirty inode metadata first: the recorded root has to describe
+        ## the tree as it is now, not as it was at the last unmount.
+        self._persist_all()
+        var inode_root: Int = 0
+        if self.itable != nil:
+            inode_root = self.itable.root_block()
+        var extent_root: Int = 0
+        if self.extent != nil and self.extent.btree != nil:
+            extent_root = self.extent.btree.root_block
+        let manifest = self._snapshot_manifest()
+        self.snapshot.ensure_subvolume(self.snapshot_subvolume_name, inode_root, inode_root, extent_root)
+        let snap = self.snapshot.create_snapshot_full(self.snapshot_subvolume_name, name, when,
+                                                      inode_root, extent_root, manifest)
+        if snap == nil:
+            return false
+        self._save_snapshot_manifest()
+        return true
+
+    proc create_snapshot(self, name: String) -> Bool:
+        return self.create_snapshot_at(name, clock())
+
+    proc list_snapshots(self) -> Array:
+        if self.snapshot == nil:
+            return []
+        return self.snapshot.list_snapshots(self.snapshot_subvolume_name)
+
+    proc delete_snapshot(self, name: String) -> Bool:
+        if self.snapshot == nil:
+            return false
+        let ok = self.snapshot.delete_snapshot(self.snapshot_subvolume_name, name)
+        if ok:
+            self._save_snapshot_manifest()
+        return ok
+
+    proc diff_snapshots(self, snap1: String, snap2: String) -> Dict:
+        if self.snapshot == nil:
+            return {}
+        return self.snapshot.diff_snapshots(self.snapshot_subvolume_name, snap1, snap2)
+
+    proc snapshot_count(self) -> Int:
+        if self.snapshot == nil:
+            return 0
+        return self.snapshot.snapshot_count()
+
     ## Delete inodes whose last link is gone and which nothing has open.
     ##
     ## unlink() does this immediately unless a descriptor is open, because a
@@ -1282,6 +1385,8 @@ class VFS:
                 if meta_written == 0:
                     print("SageFS: segment type table could not be written; the next mount " +
                           "will refuse to relocate segments or check for orphaned blocks.")
+
+        self._save_snapshot_manifest()
 
         let sb_bytes = self.sb.serialize()
         let bs = self._init_block_size()

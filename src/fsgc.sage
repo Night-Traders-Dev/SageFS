@@ -55,6 +55,14 @@ class GarbageCollector:
         if entry == nil:
             return false
 
+        ## A snapshot root keeps referencing blocks the live tree may have
+        ## overwritten or unlinked, and nothing reference-counts them yet, so GC
+        ## could relocate or free a block a snapshot still points at. Refuse
+        ## while any snapshot exists rather than corrupting it silently.
+        if self.vfs != nil and self.vfs.snapshot != nil and self.vfs.snapshot.has_snapshots():
+            self.segments_refused = self.segments_refused + 1
+            return false
+
         var live = 0
         var i = 0
         while i < self.sm.blocks_per_segment:

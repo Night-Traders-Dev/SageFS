@@ -174,6 +174,118 @@ proc test_snapshot_to_dict():
     check("snap dict root", d["root_block"], 42)
     check("snap dict time", d["creation_time"], 999)
 
+proc in_array(arr: Array, v: Int) -> Bool:
+    for x in arr:
+        if x == v:
+            return true
+    return false
+
+proc test_rotation():
+    print("Rotation policy:")
+    let engine = SnapshotEngine()
+    engine.snapshot_limit = 2
+    let subvol = engine.create_subvolume("rot", 100)
+    engine.create_snapshot("rot", "oldest", 100)
+    engine.create_snapshot("rot", "middle", 200)
+    engine.create_snapshot("rot", "newest", 300)
+    check("rotation keeps the limit", subvol.snapshot_count(), 2)
+    check_nil("oldest snapshot evicted", subvol.get_snapshot("oldest"))
+    check_not_nil("middle kept", subvol.get_snapshot("middle"))
+    check_not_nil("newest kept", subvol.get_snapshot("newest"))
+
+proc test_writable_clone():
+    print("Writable subvolume from snapshot:")
+    let engine = SnapshotEngine()
+    let subvol = engine.create_subvolume("data", 50)
+    subvol.set_roots(51, 52)
+    let snap = subvol.create_snapshot_full("base", 10, 51, 52, {})
+    check_bool("snapshot is read-only by default", snap.is_read_only())
+    let clone = engine.create_subvolume_from_snapshot("data", "base", "clone")
+    check_not_nil("clone created", clone)
+    check("clone starts at snapshot inode root", clone.root_inode, 51)
+    check("clone starts at snapshot extent root", clone.root_extent, 52)
+    check_bool("clone is writable", clone.writable)
+    check_bool("clone has its own id", clone.id != subvol.id)
+    check("original snapshot still read-only", snap.is_read_only())
+    check_nil("clone missing from original subvolume",
+              subvol.get_snapshot("clone"))
+
+proc test_manifest_diff():
+    print("Manifest diff:")
+    let engine = SnapshotEngine()
+    let subvol = engine.create_subvolume("diff", 1)
+    var m1: Dict = {}
+    m1["2"] = "10:1:100"
+    m1["3"] = "20:1:200"
+    var m2: Dict = {}
+    m2["2"] = "10:1:101"
+    m2["4"] = "5:1:300"
+    subvol.create_snapshot_full("a", 10, 100, 200, m1)
+    subvol.create_snapshot_full("b", 20, 101, 201, m2)
+    let d = engine.diff_snapshots("diff", "a", "b")
+    check("diff detail", d["detail"], "manifest")
+    check("one added", len(d["added"]), 1)
+    check_bool("added inode is 4", in_array(d["added"], 4))
+    check("one removed", len(d["removed"]), 1)
+    check_bool("removed inode is 3", in_array(d["removed"], 3))
+    check("one modified", len(d["modified"]), 1)
+    check_bool("modified inode is 2", in_array(d["modified"], 2))
+    check_bool("diff reports change", d["changed"])
+    let same = engine.diff_snapshots("diff", "a", "a")
+    check_bool("same snapshot is unchanged", not same["changed"])
+
+proc test_serialize_roundtrip():
+    print("Serialization round-trip:")
+    let engine = SnapshotEngine()
+    let subvol = engine.create_subvolume("data", 70)
+    subvol.set_roots(71, 72)
+    var manifest: Dict = {}
+    manifest["2"] = "10:1:555"
+    let snap = subvol.create_snapshot_full("snap", 1234, 71, 72, manifest)
+    snap.set_writable(false)
+    let text = engine.serialize()
+    let loaded = SnapshotEngine()
+    check_bool("load_text accepts manifest", loaded.load_text(text))
+    check("subvolume count after load", len(loaded.list_subvolumes()), 1)
+    let sv = loaded.get_subvolume("data")
+    check_not_nil("subvolume restored", sv)
+    check("restored inode root", sv.root_inode, 71)
+    check("restored extent root", sv.root_extent, 72)
+    check("snapshot count after load", sv.snapshot_count(), 1)
+    let sn = sv.get_snapshot("snap")
+    check_not_nil("snapshot restored", sn)
+    check("restored creation time", sn.creation_time, 1234)
+    check("restored inode root on snapshot", sn.inode_root, 71)
+    check_bool("restored manifest known", sn.manifest_known)
+    check("restored manifest value", sn.manifest["2"], "10:1:555")
+    check_bool("restored read-only", sn.is_read_only())
+    check_bool("next id advanced", loaded.next_subvol_id > engine.next_subvol_id - 1)
+    let bad = SnapshotEngine()
+    check_bool("garbage rejected", not bad.load_text("not a manifest"))
+
+proc test_save_load_buffer():
+    print("SSA manifest save/load:")
+    let engine = SnapshotEngine()
+    let subvol = engine.create_subvolume("ssa", 90)
+    var manifest: Dict = {}
+    manifest["5"] = "44:2:777"
+    subvol.create_snapshot_full("s", 55, 90, 91, manifest)
+    let bs: Int = 4096
+    let image: Bytes = bytes(200 * bs)
+    let wrote = engine.save(image, 10, 128, bs)
+    check_bool("manifest written to SSA", wrote > 0)
+    let loaded = SnapshotEngine()
+    check_bool("manifest loaded from SSA", loaded.load(image, 10, 128, bs))
+    let sv = loaded.get_subvolume("ssa")
+    check_not_nil("SSA subvolume restored", sv)
+    if sv != nil:
+        let sn = sv.get_snapshot("s")
+        check_not_nil("SSA snapshot restored", sn)
+        if sn != nil:
+            check("SSA manifest restored", sn.manifest["5"], "44:2:777")
+    let absent = SnapshotEngine()
+    check_bool("no marker reads as empty", not absent.load(image, 150, 50, bs))
+
 proc main():
     print("=== SageFS Snapshot Engine Tests ===")
     test_subvolume_lifecycle()
@@ -184,6 +296,11 @@ proc main():
     test_generation()
     test_subvolume_to_dict()
     test_snapshot_to_dict()
+    test_rotation()
+    test_writable_clone()
+    test_manifest_diff()
+    test_serialize_roundtrip()
+    test_save_load_buffer()
     print("")
     print("Results: " + str(TESTS_PASSED) + "/" + str(TESTS_RUN) + " passed")
     if TESTS_PASSED == TESTS_RUN:

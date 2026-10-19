@@ -39,7 +39,7 @@ Status markers used below:
 | ⚠️ | implemented, but not currently called by any I/O path |
 | ❌ | stubbed, simulated, or not implemented |
 
-**Tests: 52/52 files, 1774 assertions, all passing** under the bytecode VM
+**Tests: 53/53 files, 1805 assertions, all passing** under the bytecode VM
 (`./sagemake test`). A test file that asserts nothing is reported as a failure
 rather than passing silently. The C backend compiles all 33 modules, but the assertion
 suite is run on the bytecode VM only, so a native regression would not be caught
@@ -177,23 +177,24 @@ the module loop in `Known issues` lists the command.
 ### 📸 Snapshots & Subvolumes
 - ✅ **CoW B+ tree** — real copy-on-write with generation counters, sibling
   borrow and merge (`btree.sage`)
-- ❌ **Snapshots** — the data structures exist and are wired into `VFS`, but
-  nothing can be created or read. `SnapshotEngine` is constructed at mount and
-  never persisted, so a snapshot dies with the process that took it. There is no
-  read path: a snapshot cannot be mounted. The tree is re-rooted to block 0 on
-  every mount, so snapshot roots would not survive a remount even if one could be
-  taken.
-
-  `snapshot_cli.sage` is the sharpest illustration of how little works: it builds
-  a **fresh, empty** `SnapshotEngine()` on every invocation and never mounts a
-  volume, so `create` cannot succeed under any input — there is no subvolume to
-  find — and `list` always reports an empty set. Its usage text advertises both.
-
-  Making snapshots real means persisting subvolume and snapshot records, rooting
-  the tree at a snapshot's block rather than block 0, and a read path that
-  resolves through a snapshot. That is a feature, not a wiring fix.
-- ❌ **Writable snapshots, snapshot diff, rotation policy** — not implemented.
-  `diff_snapshots()` returns the two root blocks; it does not diff.
+- ✅ **Snapshot records** — `VFS.create_snapshot()` persists the inode-table
+  root and extent-tree root of a subvolume, plus a per-inode manifest of
+  `size:mode:crc32c(content)`. Records live in the reserved SSA slot, so they
+  survive unmount/remount. `list_snapshots()` and `delete_snapshot()` are real.
+- ✅ **Snapshot diff** — `diff_snapshots(a, b)` compares manifests and returns
+  genuine `added`/`removed`/`modified` inode lists. Snapshots taken by older
+  code (no manifest) fall back to a roots-only comparison, reported as
+  `detail = "roots-only"`.
+- ✅ **Rotation policy** — `SnapshotEngine.snapshot_limit` drops the oldest
+  snapshots (by persisted creation time) when a new one is taken.
+- ✅ **Writable clone** — `create_subvolume_from_snapshot()` creates an
+  independent writable subvolume rooted at the snapshot's roots, so cloned
+  volumes can diverge from it.
+- ❌ **Not a read path** — a snapshot cannot be mounted, and path resolution
+  never resolves through a snapshot's tree. Blocks shared with a snapshot are
+  not reference-counted: `fsgc` refuses to collect while any snapshot exists,
+  but `unlink` can still free inline or extent blocks a snapshot points at.
+  Snapshots are a metadata/history feature today, not a backup.
 
 ### 📦 Storage Efficiency
 - ✅ **Extent tree** — one B+ tree keyed by `(inode, type, offset)`
@@ -288,7 +289,7 @@ SageFS integrates Python-like readable and C-like performant SageLang to deliver
     against this implementation
   - No lock-free hot paths, no io_uring
 
-- **Development**: 52 test files, 1774 assertions, 9 CLI tools
+- **Development**: 53 test files, 1805 assertions, 9 CLI tools
 
 The binary image format uses little-endian encoding with 4 KiB blocks and 512
 blocks per segment. The B+ tree is the exception: its node magic and its keys
@@ -396,7 +397,7 @@ What is missing is a working session setup.
 ### Run Tests
 
 ```bash
-# Full test suite — 52 files, 1774 assertions
+# Full test suite — 53 files, 1805 assertions
 ./sagemake test
 
 # A single file
@@ -970,14 +971,14 @@ entry points:
 | Command | What it does |
 | --- | --- |
 | `./sagemake build` | compiles the tools into `build/` |
-| `./sagemake test` | runs all 52 test files, 1774 assertions |
+| `./sagemake test` | runs all 53 test files, 1805 assertions |
 | `build/mkfs.sagefs <image> [--size MB] [--label NAME] [--block-size N] [--segment-size N] [--force]` | format an image |
 | `build/mkfs.sagefs --check <image>` | verify the magic number |
 | `sage --runtime bytecode -I src src/mount.sage <image> <mountpoint>` | mount via FUSE |
 | `sage --runtime bytecode -I src src/tools/stats_cli.sage <image>` | superblock/segment/allocator/cache summary |
 | `sage --runtime bytecode -I src src/tools/defrag_cli.sage <image> <inode>` | extent report — reports only, does not defragment |
 | `sage --runtime bytecode -I src src/tools/scrub_cli.sage <image>` | currently cannot detect any mismatch |
-| `sage --runtime bytecode -I src src/tools/snapshot_cli.sage <cmd> <subvol>` | operates on an in-memory engine; never opens the image |
+| `sage --runtime bytecode -I src src/tools/snapshot_cli.sage <image> <cmd>` | mount-backed snapshot create/list/delete/diff |
 | `sage --runtime bytecode -I src src/tools/dedup_cli.sage <image>` | byte-scan reporting every block as unique |
 | `sage --runtime bytecode -I src src/tools/balance_cli.sage` | prints RAID geometry; does nothing |
 
