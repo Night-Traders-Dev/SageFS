@@ -983,7 +983,10 @@ class VFS:
         let inode_obj = self.inode.get_inode(ino)
         if inode_obj == nil or not inode_obj.is_dir():
             return
-        let children: Array = self.inode.read_dir_entries(ino)
+        ## Through the VFS, not the inode manager: a directory that spilled to
+        ## blocks has no inline payload, and reading only that made every entry
+        ## in it look unreferenced, so mount recomputed their link counts to 0.
+        let children: Array = self.read_dir_entries(ino)
         for entry in children:
             if dict_has(refs, entry.ino):
                 refs[entry.ino] = refs[entry.ino] + 1
@@ -1869,6 +1872,19 @@ class VFS:
                 info["blocks"] = 0
                 info["nlink"] = 1
         return info
+
+    proc read_dir_entries(self, ino: Int) -> Array:
+        ## Directory entries through the inode's actual storage class.
+        ##
+        ## Fsck walks with this rather than InodeManager.read_dir_entries(),
+        ## which can only see an inline payload. On a directory that spilled to
+        ## blocks that returned nothing, so every entry looked unreferenced --
+        ## and because `fsck --repair` deletes anything it cannot reach, a
+        ## repair run would have deleted every file in the directory.
+        let inode_obj = self.inode.get_inode(ino)
+        if inode_obj == nil or not inode_obj.is_dir():
+            return []
+        return self._decode_dir_data(ino).read_dir()
 
     proc readdir(self, path: String) -> Array[String]:
         var entries: Array[String] = []

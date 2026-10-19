@@ -150,6 +150,10 @@ class Fsck:
         self.sit = sit
         self.csum_tree = csum_tree
         self.repair = repair
+        ## Set to the mounted VFS by the entry point. Without it the walk falls
+        ## back to InodeManager.read_dir_entries(), which only sees inline
+        ## payloads; see walk().
+        self.reader = nil
 
     proc run(self) -> FsckReport:
         let report: FsckReport = FsckReport()
@@ -326,7 +330,13 @@ class Fsck:
         ## cycle guard never fired, and the issues that resulted were reported
         ## against a DirEntry -- "target=<instance of DirEntry>: directory
         ## references missing inode".
-        let children: Array = self.inodes.read_dir_entries(ino)
+        ## The VFS reads a directory through whichever storage class it is in,
+        ## so a spilled one lists its entries. InodeManager alone can only see
+        ## the inline payload, and on a spilled directory that yields nothing --
+        ## which made every entry in it an orphan, and `--repair` deletes those.
+        var children: Array = self.inodes.read_dir_entries(ino)
+        if self.reader != nil:
+            children = self.reader.read_dir_entries(ino)
         for entry in children:
             if dict_has(refs, entry.ino):
                 refs[entry.ino] = refs[entry.ino] + 1
@@ -437,6 +447,10 @@ proc main():
     ##
     ## csum_tree is still nil: there is no checksum tree on the VFS to hand over.
     let fsck: Fsck = Fsck(fs.sb, fs.inode, fs.nat, fs.segment, nil, repair)
+    ## Hand the walk something that can read a spilled directory. Without this,
+    ## entries past the inline boundary are invisible to the orphan check, and
+    ## --repair deletes them.
+    fsck.reader = fs
     let report: FsckReport = fsck.run()
     report.print_report()
 

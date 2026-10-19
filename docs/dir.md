@@ -4,7 +4,7 @@
 
 ## Purpose
 
-Implements the POSIX namespace on top of [inodes](inode.md) and the [CoW B+ tree](btree.md). Small directories keep their entries inline in the inode; larger directories are backed by a hashed B+ tree for O(log n) lookups.
+Implements the POSIX namespace on top of [inodes](inode.md) and the [CoW B+ tree](btree.md). A directory's listing is serialised by `DirManager` and stored in the directory's own inode: inline while it fits, and spilled to extents once it does not. There is no separate on-disk directory index -- lookups decode the listing and scan it.
 
 ## Constants
 
@@ -12,7 +12,7 @@ Implements the POSIX namespace on top of [inodes](inode.md) and the [CoW B+ tree
 |----------|-------|---------|
 | `MAX_NAME_LEN` | `255` | Max filename length |
 | `DIR_ENTRY_SIZE` | `16` | Fixed portion of a dentry (hash 4 + ino 4 + len 2 + type 1 + pad 5) |
-| `MAX_INLINE_DENTRIES` | `200` | Entries kept inline before converting to a B+ tree |
+| `MAX_INLINE_DENTRIES` | `200` | Entries accepted before the directory refuses new names |
 
 ### Directory Entry Types (`type` field)
 
@@ -41,9 +41,27 @@ A single directory entry (name hash, target inode, name length, type, name).
 | `rename(old_dir, old_name, new_dir, new_name) -> Bool` | Atomic rename/move |
 | `make_dir(parent_ino, name, uid, gid) -> Int` | Create a subdirectory |
 
-## Inline → B+ Tree Promotion
+## Inline → Block Spill
 
-Directories start with entries stored inline in the inode. Once they exceed `MAX_INLINE_DENTRIES`, the manager promotes them to a hashed B+ tree keyed by `hash_filename(name)`, keeping lookups fast as directories grow.
+A directory starts with its listing in the inode's inline data. `INLINE_DATA_MAX`
+(3400 bytes, and the listing is hex-encoded, so roughly 94 `fileNNN.txt` entries)
+is the point at which `set_inline_data()` refuses. `VFS._save_dir()` then spills
+the decoded listing to extents through `_migrate_inline_to_blocks()`, and reads it
+back through `read_inode_data()` -- the same path as any other block-mapped file.
+A spilled inode has no inline payload, so `is_inline()` is false and the extents
+are authoritative.
+
+`MAX_INLINE_DENTRIES` (200) is the ceiling `DirManager.add_entry()` enforces.
+Past it the directory refuses the name rather than accepting one it cannot
+record; `create_file()` and `mkdir()` propagate that refusal. The previous
+documentation described a hashed B+ tree promotion that was never written, and
+the ceiling was not enforced, so names were accepted and silently dropped.
+
+Reading the listing must go through the inode's storage class. Both the mount-time
+link-count recomputation (`VFS._walk_link_counts`) and fsck's tree walk originally
+called `InodeManager.read_dir_entries()`, which only sees inline data; on a spilled
+directory that made every entry look unreferenced, zeroed every link count, and
+would have made `fsck --repair` delete the whole directory.
 
 ## Related
 

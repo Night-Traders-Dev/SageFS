@@ -27,6 +27,7 @@
 
 import vfs
 import mkfs
+import fsck as fsck_module
 
 var passed: Int = 0
 var failed: Int = 0
@@ -82,6 +83,22 @@ let first: Int = fs2.open("/f0.txt", 0)
 check("and its first", first >= 0, true)
 if first >= 0:
     fs2.close(first)
+
+## Mount recomputes link counts by walking the tree. That walk used
+## InodeManager.read_dir_entries(), which only sees an inline payload, so on a
+## spilled directory every entry looked unreferenced and every file came back
+## with nlink=0.
+check("link counts survive the remount", fs2.stat("/f0.txt")["nlink"], 1)
+
+## fsck's walk had the same defect, and there the consequence was worse than a
+## wrong number: `--repair` deletes what the walk cannot reach, so it would have
+## deleted every file here. It now reads through the VFS when one is supplied.
+let checker = fsck_module.Fsck(fs2.sb, fs2.inode, fs2.nat, fs2.segment, nil, false)
+checker.reader = fs2
+let rep = checker.run()
+check("the tree walk reaches every inode", rep.inodes_scanned, created + 2)
+check("no inode is reported as an orphan", len(rep.issues), 0)
+check("fsck calls the volume clean", rep.is_clean(), true)
 check("unmount", fs2.unmount(), true)
 
 print("  Results: " + str(passed) + "/" + str(passed + failed) + " passed")

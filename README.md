@@ -39,7 +39,7 @@ Status markers used below:
 | ⚠️ | implemented, but not currently called by any I/O path |
 | ❌ | stubbed, simulated, or not implemented |
 
-**Tests: 51/51 files, 1623 assertions, all passing** under the bytecode VM
+**Tests: 51/51 files, 1627 assertions, all passing** under the bytecode VM
 (`./sagemake test`). A test file that asserts nothing is reported as a failure
 rather than passing silently. The C backend compiles all 33 modules, but the assertion
 suite is run on the bytecode VM only, so a native regression would not be caught
@@ -276,7 +276,7 @@ SageFS integrates Python-like readable and C-like performant SageLang to deliver
     against this implementation
   - No lock-free hot paths, no io_uring
 
-- **Development**: 51 test files, 1623 assertions, 9 CLI tools
+- **Development**: 51 test files, 1627 assertions, 9 CLI tools
 
 The binary image format uses little-endian encoding with 4 KiB blocks and 512
 blocks per segment. The B+ tree is the exception: its node magic and its keys
@@ -384,7 +384,7 @@ What is missing is a working session setup.
 ### Run Tests
 
 ```bash
-# Full test suite — 51 files, 1623 assertions
+# Full test suite — 51 files, 1627 assertions
 ./sagemake test
 
 # A single file
@@ -877,7 +877,7 @@ entry points:
 | Command | What it does |
 | --- | --- |
 | `./sagemake build` | compiles the tools into `build/` |
-| `./sagemake test` | runs all 51 test files, 1602 assertions |
+| `./sagemake test` | runs all 51 test files, 1627 assertions |
 | `build/mkfs.sagefs <image> [--size MB] [--label NAME] [--block-size N] [--segment-size N] [--force]` | format an image |
 | `build/mkfs.sagefs --check <image>` | verify the magic number |
 | `sage --runtime bytecode -I src src/mount.sage <image> <mountpoint>` | mount via FUSE |
@@ -1185,13 +1185,18 @@ allocator, the VFS round trip, unlink (both the retained-with-data case and the
 deleted-when-empty case), migration from the area, a deliberately corrupted root,
 dirty-only persist, and a genuine v1.4 image rewritten to look like one.
 
-## Directory entries still do not scale (the next piece, and it is now loud)
+## Directory entries: the inline ceiling, and what replaced it
 
-The inode table removed the 32 KiB metadata ceiling, but **directory entries are a
-separate limit and were not touched**. A directory is still stored as one hex blob
-in the parent inode's inline data, capped by `INLINE_DATA_MAX` of 3400. A
-`fileNNN.txt` dentry costs 36 hex characters, so one directory holds **94
-entries**; `MAX_INLINE_DENTRIES` caps it at 200 by the same mechanism.
+The inode table removed the 32 KiB metadata ceiling, but directory entries were a
+separate limit. A directory was stored as one hex blob in the parent inode's
+inline data, capped by `INLINE_DATA_MAX` of 3400. A `fileNNN.txt` dentry costs 36
+hex characters, so one directory held **94 entries**.
+
+**That ceiling is gone.** A directory that outgrows its inode now spills to
+blocks, the same way a file does, and `MAX_INLINE_DENTRIES` (200) is the honest
+limit — enforced by refusing rather than silently dropping the name. The rest of
+this section is the history of getting there, because every failure along the way
+was silent until a remount.
 
 Past that ceiling the directory was not recorded *at all*. `set_inline_data()`
 refuses anything over the limit and returns false having changed nothing, so the
@@ -1246,6 +1251,16 @@ whole time; nothing asked for it.
 `MAX_INLINE_DENTRIES` is now the honest ceiling. Removing it — so a directory grows
 until the volume is full — is a further change, and would want the entries in their
 own index rather than in one inode's worth of blocks.
+
+Two things read directory listings through `InodeManager.read_dir_entries()`,
+which can only see an inline payload, and both were wrong once a directory spilled:
+mount recomputed every link count to 0, and fsck's tree walk could not reach the
+entries at all. The second was not cosmetic — fsck treats what it cannot reach as
+an orphan, and `--repair` deletes orphans, so a repair run on a spilled directory
+would have deleted every file in it. Both now read through `VFS.read_dir_entries()`,
+which decodes whichever storage class the inode is in. `fsck` reports a spilled
+volume clean, and `testing/test_bigdir.sage` pins the walk, the link counts and the
+repair-dangerous case together.
 
 The fix is to give directory entries their own index — the same treatment the
 inode table just got, and independent for the same reason. That is the next piece
