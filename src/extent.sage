@@ -73,9 +73,9 @@ class ExtentTree:
 
     ## Read item data from a leaf node's data_area.
     proc _read_data(self, leaf: btree.BTreeNode, item: btree.BTreeItem) -> Bytes:
-        let val = bytes()
-        for i in range(item.data_size):
-            bytes_push(val, bytes_get(leaf.data_area, item.data_offset + i))
+        let val: Bytes = bytes(item.data_size)
+        if item.data_size > 0:
+            bytes_copy_range(val, 0, leaf.data_area, item.data_offset, item.data_size)
         return val
 
     ## Find the first leaf item with key >= given key.
@@ -168,6 +168,20 @@ class ExtentTree:
 
         return nil
 
+    ## Does the inode have at least one extent?
+    ##
+    ## write() asks this on every write to decide whether a small file may stay
+    ## inline. It used to call _collect_extents(), which walks and decodes every
+    ## extent in the file; that made appending to an N-extent file O(N) per
+    ## write and the whole append loop O(N^2). An indexed search for the first
+    ## possible key answers the same question in O(log N).
+    proc has_extents(self, ino: Int) -> Bool:
+        let sgr = self._search_ge(self._key(ino, 0))
+        if sgr == nil:
+            return false
+        let item = sgr.leaf.items[sgr.idx]
+        return item.key.object_id == ino and item.key.type == EXTENT_ITEM
+
     ## Collect all extents for the given inode.
     proc _collect_extents(self, ino: Int):
         var result = []
@@ -235,9 +249,17 @@ class ExtentTree:
         if length > MAX_EXTENT_LEN:
             length = MAX_EXTENT_LEN
 
-        # Delete any existing extent at the exact file_offset
-        let existing_key = self._key(ino, file_offset)
-        self.btree.delete(existing_key)
+        ## insert() replaces the value when the key already exists, so an exact
+        ## match only needs deleting when it is not the key we merge into below
+        ## (otherwise the merged run and the old record would both remain).
+        ## Detecting the exact match is a read-only tree walk; the old code
+        ## deleted unconditionally, which made the common append pay for a full
+        ## copy-on-write delete of a key that was not there.
+        let exact = self._search_ge(self._key(ino, file_offset))
+        if exact != nil:
+            let exact_item = exact.leaf.items[exact.idx]
+            if exact_item.key.object_id == ino and exact_item.key.type == EXTENT_ITEM and exact_item.key.offset == file_offset:
+                self.btree.delete(self._key(ino, file_offset))
 
         # Merging is what turns adjacent single-block extents back into a run, and
         # a run through a shared block points at whatever follows it in the
@@ -266,7 +288,9 @@ class ExtentTree:
                     let left_ext = extent_from_bytes(self._read_data(leaf, prev_item))
                     if left_ext.end_offset() == file_offset and left_ext.block_addr + left_ext.length == block_addr:
                         if left_ext.length + length <= MAX_EXTENT_LEN:
-                            self.btree.delete(self._key(ino, left_ext.file_offset))
+                            ## Inserting at the left extent's key below replaces
+                            ## it with the merged run; deleting it here cost a
+                            ## second copy-on-write walk of the tree.
                             file_offset = left_ext.file_offset
                             block_addr = left_ext.block_addr
                             length = left_ext.length + length

@@ -41,6 +41,35 @@ proc write_key(buf: Bytes, key):
     for i in range(7):
         bytes_push(buf, (key.offset >> (48 - i * 8)) & 0xFF)
 
+proc put_le32(buf: Bytes, off: Int, val: Int):
+    bytes_set(buf, off, val & 0xFF)
+    bytes_set(buf, off + 1, (val >> 8) & 0xFF)
+    bytes_set(buf, off + 2, (val >> 16) & 0xFF)
+    bytes_set(buf, off + 3, (val >> 24) & 0xFF)
+
+proc put_le64(buf: Bytes, off: Int, val: Int):
+    var i = 0
+    while i < 8:
+        bytes_set(buf, off + i, (val >> (i * 8)) & 0xFF)
+        i = i + 1
+
+proc put_be32(buf: Bytes, off: Int, val: Int):
+    bytes_set(buf, off, (val >> 24) & 0xFF)
+    bytes_set(buf, off + 1, (val >> 16) & 0xFF)
+    bytes_set(buf, off + 2, (val >> 8) & 0xFF)
+    bytes_set(buf, off + 3, val & 0xFF)
+
+proc put_key(buf: Bytes, off: Int, key):
+    var i = 0
+    while i < 8:
+        bytes_set(buf, off + i, (key.object_id >> (56 - i * 8)) & 0xFF)
+        i = i + 1
+    bytes_set(buf, off + 8, key.type & 0xFF)
+    i = 0
+    while i < 7:
+        bytes_set(buf, off + 9 + i, (key.offset >> (48 - i * 8)) & 0xFF)
+        i = i + 1
+
 proc read_le32(buf: Bytes, off: Int) -> Int:
     let b0 = bytes_get(buf, off)
     let b1 = bytes_get(buf, off + 1)
@@ -146,37 +175,51 @@ class BTreeNode:
         self.valid = false
 
     proc serialize(self) -> Bytes:
-        let b = bytes()
-        write_be32(b, BTREE_MAGIC)
+        ## Start from a zeroed block and write fields in place. The previous
+        ## version appended byte by byte and then padded to 4096 with a
+        ## bytes_push() loop, so serialising even a one-item node cost thousands
+        ## of interpreted calls -- on every B-tree update.
+        let data_len: Int = bytes_len(self.data_area)
+        ## Size the buffer for the real contents, padding only when smaller than
+        ## one block. Hard-coding 4096 hid oversized nodes from needs_split(),
+        ## which asks this method how large the node is; the node was then
+        ## written truncated, losing item records and the tail of the data area.
+        var size: Int = BTREE_NODE_SIZE
         if self.is_leaf:
-            bytes_push(b, 1)
-        else:
-            bytes_push(b, 0)
-        write_le32(b, self.level)
-        write_le64(b, self.generation)
-        write_le64(b, self.owner_nid)
-        write_le32(b, self.num_items)
-        write_le32(b, bytes_len(self.data_area))
-        for _ in range(7):
-            bytes_push(b, 0)
+            let needed: Int = 40 + 24 * self.num_items + data_len
+            if needed > size:
+                size = needed
+        let b: Bytes = bytes(size)
+        put_be32(b, 0, BTREE_MAGIC)
+        if self.is_leaf:
+            bytes_set(b, 4, 1)
+        put_le32(b, 5, self.level)
+        put_le64(b, 9, self.generation)
+        put_le64(b, 17, self.owner_nid)
+        put_le32(b, 25, self.num_items)
+        put_le32(b, 29, data_len)
 
+        var off = 40
         if self.is_leaf:
-            for i in range(self.num_items):
+            var i = 0
+            while i < self.num_items:
                 let item = self.items[i]
-                write_key(b, item.key)
-                write_le32(b, item.data_offset)
-                write_le32(b, item.data_size)
-            for i in range(bytes_len(self.data_area)):
-                bytes_push(b, bytes_get(self.data_area, i))
+                put_key(b, off, item.key)
+                put_le32(b, off + 16, item.data_offset)
+                put_le32(b, off + 20, item.data_size)
+                off = off + 24
+                i = i + 1
+            if data_len > 0:
+                bytes_copy_range(b, off, self.data_area, 0, data_len)
         else:
-            for i in range(self.num_items):
+            var i = 0
+            while i < self.num_items:
                 let ptr = self.pointers[i]
-                write_key(b, ptr.key)
-                write_le64(b, ptr.block_addr)
-                write_le64(b, ptr.generation)
-
-        while bytes_len(b) < BTREE_NODE_SIZE:
-            bytes_push(b, 0)
+                put_key(b, off, ptr.key)
+                put_le64(b, off + 16, ptr.block_addr)
+                put_le64(b, off + 24, ptr.generation)
+                off = off + 32
+                i = i + 1
         return b
 
     proc deserialize(self, data: Bytes):
@@ -202,8 +245,20 @@ class BTreeNode:
                 let data_sz = read_le32(data, off + 20)
                 push(self.items, BTreeItem(key, data_off, data_sz))
                 off = off + 24
-            for i in range(data_area_len):
-                bytes_push(self.data_area, bytes_get(data, off + i))
+            if data_area_len > 0:
+                self.data_area = bytes(data_area_len)
+                ## A block is only so large. If the recorded data area does not
+                ## fit after the item records -- a node written before the size
+                ## check below existed, or a single value larger than a block --
+                ## copy the part that is present and leave the rest zeroed. The
+                ## old append loop did this implicitly. The range copy refuses
+                ## the whole request when the source is short, which turned one
+                ## truncated tail into an entirely blank node.
+                var avail: Int = bytes_len(data) - off
+                if avail > data_area_len:
+                    avail = data_area_len
+                if avail > 0:
+                    bytes_copy_range(self.data_area, 0, data, off, avail)
         else:
             for i in range(self.num_items):
                 let key = read_key(data, off)
@@ -317,28 +372,83 @@ class BTreeNode:
             self.items[curr - 1] = temp
             curr = curr - 1
 
-    proc split(self) -> SplitResult:
+    ## split_index — how many items the left half should keep.
+    ##
+    ## Item count alone is wrong once values differ in size. Splitting 15 items
+    ## down the middle can leave one half with two large directory payloads and
+    ## push it back over the block size, where the old write path silently
+    ## truncated it. Fill the left half by serialized size instead, stopping
+    ## before it outgrows one block or the key limit.
+    proc split_index(self) -> Int:
+        let n: Int = self.num_items
+        if n <= 2:
+            return 1
+        if not self.is_leaf:
+            var mid: Int = int(n / 2)
+            if mid > BTREE_MAX_KEYS:
+                mid = BTREE_MAX_KEYS
+            if mid >= n:
+                mid = n - 1
+            return mid
+        ## Balance by bytes, not item count, so both halves fit. A pure
+        ## largest-prefix rule would leave the right half nearly empty, and an
+        ## ascending insert would split that same right-hand leaf on every
+        ## insert, turning the tree into a chain of tiny nodes.
+        var total: Int = 40
+        var i = 0
+        while i < n:
+            total = total + 24 + self.items[i].data_size
+            i = i + 1
+        var best: Int = 1
+        var best_diff: Int = total
+        var left: Int = 40 + 24 + self.items[0].data_size
+        var k = 1
+        while k < n:
+            let right: Int = 40 + (total - 40) - (left - 40)
+            if left <= BTREE_NODE_SIZE and right <= BTREE_NODE_SIZE and k <= BTREE_MAX_KEYS and n - k <= BTREE_MAX_KEYS:
+                var diff: Int = left - right
+                if diff < 0:
+                    diff = -diff
+                if diff < best_diff:
+                    best_diff = diff
+                    best = k
+            if k < n - 1:
+                left = left + 24 + self.items[k].data_size
+            k = k + 1
+        return best
+
+    proc split(self, mid_idx: Int = -1) -> SplitResult:
         let new_node = BTreeNode()
         new_node.is_leaf = self.is_leaf
         new_node.level = self.level
         new_node.generation = self.generation
         new_node.owner_nid = self.owner_nid
 
-        let mid_idx = self.num_items / 2
+        ## Integer division: `/` yields a fraction in SageLang, and assigning
+        ## that to num_items left a half-item count. Splitting then stored one
+        ## more item record than the count said, shifting the data area by the
+        ## size of that record and corrupting every value in the left node.
+        var mid: Int = mid_idx
+        if mid < 0:
+            mid = int(self.num_items / 2)
+        if mid < 1:
+            mid = 1
+        if mid >= self.num_items:
+            mid = self.num_items - 1
         var median_key = BTreeKey(0, 0, 0)
 
         if self.is_leaf:
-            median_key = self.items[mid_idx].key
-            var i = mid_idx
+            median_key = self.items[mid].key
+            var i = mid
             while i < self.num_items:
                 push(new_node.items, self.items[i])
                 new_node.num_items = new_node.num_items + 1
                 i = i + 1
 
-            let remove_count = self.num_items - mid_idx
+            let remove_count = self.num_items - mid
             for _ in range(remove_count):
                 pop(self.items)
-            self.num_items = mid_idx
+            self.num_items = mid
 
             var new_data = bytes()
             for i in range(new_node.num_items):
@@ -351,16 +461,16 @@ class BTreeNode:
             new_node.data_area = new_data
         else:
             median_key = self.pointers[mid_idx].key
-            var i = mid_idx
+            var i = mid
             while i < self.num_items:
                 push(new_node.pointers, self.pointers[i])
                 new_node.num_items = new_node.num_items + 1
                 i = i + 1
 
-            let remove_count = self.num_items - mid_idx
+            let remove_count = self.num_items - mid
             for _ in range(remove_count):
                 pop(self.pointers)
-            self.num_items = mid_idx
+            self.num_items = mid
 
         # Compact the original (left) node's data_area (leaf nodes only)
         if self.is_leaf:
@@ -431,9 +541,19 @@ class BTreeEngine:
         ## yet.
         if node.num_items > BTREE_MAX_KEYS:
             return true
-        if node.num_items > 1 and bytes_len(node.serialize()) > BTREE_NODE_SIZE:
-            return true
-        return false
+        if node.num_items <= 1:
+            return false
+        if node.is_leaf:
+            ## Count live item bytes, not bytes_len(data_area): a replaced value
+            ## leaves its old bytes behind until compaction, and treating that
+            ## garbage as live would split a node that already fits.
+            var live: Int = 40
+            var i = 0
+            while i < node.num_items:
+                live = live + 24 + node.items[i].data_size
+                i = i + 1
+            return live > BTREE_NODE_SIZE
+        return 40 + 32 * node.num_items > BTREE_NODE_SIZE
 
     proc cow_node(self, node):
         if node.generation == self.current_generation:
@@ -591,8 +711,10 @@ class BTreeEngine:
             return
 
         var path = []
+        let old_root_addr: Int = self.root_block
         var current = self.cow_node(self.read_node(self.root_block))
         self.root_block = current.block_addr
+        var pending_write: Bool = current.block_addr != old_root_addr
 
         while not current.is_leaf:
             let idx = current.search(key)
@@ -601,20 +723,49 @@ class BTreeEngine:
                 child_idx = child_idx - 1
             elif child_idx > 0 and current.pointers[child_idx].key.compare(key) > 0:
                 child_idx = child_idx - 1
-            push(path, [current, child_idx])
+            push(path, [current, child_idx, pending_write])
 
-            let child = self.cow_node(self.read_node(current.pointers[child_idx].block_addr))
-            current.pointers[child_idx].block_addr = child.block_addr
-            current.pointers[child_idx].generation = child.generation
+            let old_addr: Int = current.pointers[child_idx].block_addr
+            let child = self.cow_node(self.read_node(old_addr))
+            pending_write = child.block_addr != old_addr
+            if pending_write:
+                current.pointers[child_idx].block_addr = child.block_addr
+                current.pointers[child_idx].generation = child.generation
+                path[len(path) - 1][2] = true
             current = child
 
         current.insert(key, data)
 
         while self.needs_split(current):
-            let split = current.split()
-            split.node.block_addr = self.allocator.alloc_block()
+            ## One split is not always enough. The halves are chosen by size,
+            ## but a badly distributed node can still leave its right part over
+            ## the limit. Keep splitting the remaining (left) part until it
+            ## fits, and carry every right-hand piece up to the parent. The old
+            ## code split once and wrote both halves unconditionally; a half
+            ## still larger than a block was then silently truncated by the
+            ## block write, which is how a directory inode came back empty.
+            var pieces = []
+            var fix = current
+            var leftmost: Bool = true
+            while self.needs_split(fix) and fix.num_items > 1:
+                let split = fix.split(fix.split_index())
+                split.node.block_addr = self.allocator.alloc_block()
+                if leftmost:
+                    current = fix
+                    leftmost = false
+                else:
+                    pieces[len(pieces) - 1][1] = fix
+                push(pieces, [split.median_key, split.node])
+                ## The right half may still be too large; split it as well
+                ## before it is handed to the parent, or it would be written
+                ## truncated just like the old single-split path.
+                fix = split.node
+
             self.write_node(current)
-            self.write_node(split.node)
+            var pi = 0
+            while pi < len(pieces):
+                self.write_node(pieces[pi][1])
+                pi = pi + 1
 
             if len(path) == 0:
                 let new_root = BTreeNode()
@@ -623,8 +774,11 @@ class BTreeEngine:
                 new_root.generation = self.current_generation
                 new_root.block_addr = self.allocator.alloc_block()
                 push(new_root.pointers, BTreePointer(BTreeKey(0, 0, 0), current.block_addr, self.current_generation))
-                push(new_root.pointers, BTreePointer(split.median_key, split.node.block_addr, self.current_generation))
-                new_root.num_items = 2
+                pi = 0
+                while pi < len(pieces):
+                    push(new_root.pointers, BTreePointer(pieces[pi][0], pieces[pi][1].block_addr, self.current_generation))
+                    pi = pi + 1
+                new_root.num_items = len(pieces) + 1
                 self.write_node(new_root)
                 self.root_block = new_root.block_addr
                 return
@@ -632,30 +786,37 @@ class BTreeEngine:
             let p_info = pop(path)
             let parent = p_info[0]
             let insert_at = p_info[1] + 1
-
             let old_count = parent.num_items
-            push(parent.pointers, parent.pointers[old_count - 1])
+            let add_count = len(pieces)
+            while len(parent.pointers) < old_count + add_count:
+                push(parent.pointers, parent.pointers[len(parent.pointers) - 1])
             var k = old_count - 1
             while k >= insert_at:
-                parent.pointers[k + 1] = parent.pointers[k]
+                parent.pointers[k + add_count] = parent.pointers[k]
                 k = k - 1
-            parent.pointers[insert_at] = BTreePointer(split.median_key, split.node.block_addr, self.current_generation)
-            parent.num_items = old_count + 1
+            pi = 0
+            while pi < add_count:
+                parent.pointers[insert_at + pi] = BTreePointer(pieces[pi][0], pieces[pi][1].block_addr, self.current_generation)
+                pi = pi + 1
+            parent.num_items = old_count + add_count
 
             current = parent
 
         self.write_node(current)
         while len(path) > 0:
             let p_info = pop(path)
-            self.write_node(p_info[0])
+            if p_info[2]:
+                self.write_node(p_info[0])
 
     proc delete(self, key):
         if self.root_block == 0:
             return
 
         var path = []
+        let old_root_addr: Int = self.root_block
         var current = self.cow_node(self.read_node(self.root_block))
         self.root_block = current.block_addr
+        var pending_write: Bool = current.block_addr != old_root_addr
 
         while not current.is_leaf:
             let idx = current.search(key)
@@ -664,11 +825,15 @@ class BTreeEngine:
                 child_idx = child_idx - 1
             elif child_idx > 0 and current.pointers[child_idx].key.compare(key) > 0:
                 child_idx = child_idx - 1
-            push(path, [current, child_idx])
+            push(path, [current, child_idx, pending_write])
 
-            let child = self.cow_node(self.read_node(current.pointers[child_idx].block_addr))
-            current.pointers[child_idx].block_addr = child.block_addr
-            current.pointers[child_idx].generation = child.generation
+            let old_addr: Int = current.pointers[child_idx].block_addr
+            let child = self.cow_node(self.read_node(old_addr))
+            pending_write = child.block_addr != old_addr
+            if pending_write:
+                current.pointers[child_idx].block_addr = child.block_addr
+                current.pointers[child_idx].generation = child.generation
+                path[len(path) - 1][2] = true
             current = child
 
         let item_idx = current.search(key)

@@ -116,14 +116,22 @@ class DedupEngine:
         ## digest could otherwise produce the same string.
         if self.fingerprint_algo == DEDUP_FP_SHA256:
             return "sha256:" + checksum.sha256(data)
-        var h: Int = 0
-        let n = bytes_len(data)
-        for i in range(n):
-            h = (h * 31 + bytes_get(data, i)) & 0xFFFFFFFF
-        return "fp_" + str(h)
+        ## Use the runtime's native byte hash instead of walking 4096 bytes in
+        ## the interpreter. Dedup consults this on every full-block write, and
+        ## the per-byte loop was one of the largest costs on that path. The
+        ## table is in-memory only, so the digest's exact value has no on-disk
+        ## compatibility requirement -- only that it is stable within a mount.
+        return "fp_" + str(hash(data))
 
     proc check_inline(self, data: Bytes) -> Int:
-        let fp = self.compute_fingerprint(data)
+        return self.check_fp(self.compute_fingerprint(data))
+
+    ## Check a fingerprint the caller already computed.
+    ##
+    ## The write path decides dedup for a block and, on a miss, registers that
+    ## same block. Computing the fingerprint twice walked all 4096 bytes twice;
+    ## splitting the table lookup from the hash lets that path hash once.
+    proc check_fp(self, fp: String) -> Int:
         if not self.bloom_test(fp):
             self.misses = self.misses + 1
             return -1
@@ -136,7 +144,10 @@ class DedupEngine:
         return -1
 
     proc add_fingerprint(self, data: Bytes, block_addr: Int):
-        let fp = self.compute_fingerprint(data)
+        self.add_fp(self.compute_fingerprint(data), block_addr)
+
+    ## Register a fingerprint the caller already computed.
+    proc add_fp(self, fp: String, block_addr: Int):
         self.bloom_add(fp)
         ## Record the first location that holds this content and keep it.
         ##

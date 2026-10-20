@@ -64,6 +64,20 @@ let CRC32C_POLY: Int = 0x82F63B78
 ## Module-global lookup table, lazily initialised on first use.
 var CRC32C_TABLE: Array[Int] = []
 
+## Whether the running SageLang has the native crc32c_native(bytes) builtin.
+## The pure-Sage table loop costs about 6 ms per 4 KiB block, which shows up on
+## every metadata and data write; the native version is a single pass in C.
+## Probed once via build_info() so an older runtime still uses the fallback.
+var CRC32C_NATIVE_OK: Bool = false
+var CRC32C_NATIVE_PROBED: Bool = false
+
+proc _crc32c_native_available() -> Bool:
+    if not CRC32C_NATIVE_PROBED:
+        CRC32C_NATIVE_PROBED = true
+        let info = build_info()
+        CRC32C_NATIVE_OK = dict_has(info, "crc32c")
+    return CRC32C_NATIVE_OK
+
 ## FNV-1a over a string, byte for byte the same function the interpreter's hash()
 ## builtin uses (core/src/c/interpreter.c fnv1a_str). SageFS used to call hash()
 ## directly in three places; the interpreter and bytecode backend have it and
@@ -106,6 +120,8 @@ proc crc32c_build_table():
 proc crc32c(data: Bytes) -> Int:
     ## Compute the CRC32C (Castagnoli) checksum of `data`.
     ## Returns a 32-bit unsigned integer.
+    if _crc32c_native_available():
+        return crc32c_native(data)
     crc32c_build_table()
 
     var crc: Int = MASK32              # initial value 0xFFFFFFFF

@@ -328,9 +328,17 @@ SageFS integrates Python-like readable and C-like performant SageLang to deliver
     only, not as its block device
 
 - **Performance**:
-  - The targets listed above are aspirational; no benchmark harness has been run
-    against this implementation
-  - No lock-free hot paths, no io_uring
+  - `benchmark/bench_all.sage` runs sequential and random 4 KiB I/O plus
+    metadata operations (`sage-c --runtime bytecode -I . ../benchmark/bench_all.sage [seq_mb] [rand_ops] [meta_ops]`)
+  - Current interpreted-runtime baseline on a 64 MiB image: ~0.14 MB/s
+    sequential write, ~1.0 MB/s sequential read, ~420 metadata ops/s. These
+    numbers measure the SageVM path with the whole image resident in memory,
+    not a kernel block device
+  - Metadata and data checksums use a native CRC32C builtin when the running
+    SageLang provides one (falling back to the pure-Sage table loop), which
+    removed roughly 12 ms per 4 KiB append
+  - The targets listed above remain hardware/kernel goals; no lock-free hot
+    paths, no io_uring
 
 - **Development**: 55 test files, 1977 assertions, 10 CLI tools
 
@@ -344,6 +352,9 @@ structures.
 ---
 
 ## Performance Targets
+
+The table is the long-term hardware-target comparison, not current SageVM
+throughput. `benchmark/bench_all.sage` is the reproducible before/after driver.
 
 | Benchmark | F2FS | BTRFS | SageFS Target |
 |-----------|------|-------|---------------|

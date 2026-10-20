@@ -236,12 +236,32 @@ class VFS:
         self.dedup.add_fingerprint(contents, fresh)
         return fresh
 
+    ## Cache a verified block. B-tree nodes and file data are read far more
+    ## often than they are written, and verify-on-read recomputes a CRC32C over
+    ## the whole 4 KiB every time -- the single most expensive operation in the
+    ## interpreter. A verified block cannot change without _write_block(), which
+    ## invalidates it, so repeating that work on every traversal buys nothing.
+    proc _cache_block(self, blk_addr: Int, data: Bytes):
+        if self.block_cache == nil:
+            return
+        let key: String = str(blk_addr)
+        if not dict_has(self.block_cache, key):
+            if len(dict_keys(self.block_cache)) >= 512:
+                dict_delete(self.block_cache, dict_keys(self.block_cache)[0])
+        self.block_cache[key] = data
+
     proc _read_block(self, blk_addr: Int) -> Bytes:
+        let key: String = str(blk_addr)
+        if self.block_cache != nil and dict_has(self.block_cache, key):
+            return self.block_cache[key]
         let bs = self._init_block_size()
         let offset = blk_addr * bs
-        let needed = offset + bs
+        var result: Bytes = bytes()
         if not self._window_holds(offset, bs):
-            return self._read_block_from_file(blk_addr)
+            result = self._read_block_from_file(blk_addr)
+            self._cache_block(blk_addr, result)
+            return result
+        let needed = offset + bs
         self._ensure_image_size(needed)
         ## One slice, not bs pairs of bytes_get/bytes_push. A block read is the
         ## single most frequent operation in the filesystem, and the loop made it
@@ -253,7 +273,7 @@ class VFS:
         ## pointing at freed memory -- which is what segfaulted the compiled dedup
         ## path, where _cow_block() holds a block across a write that grows the
         ## image. Copying into a buffer we own costs one memcpy and cannot dangle.
-        let result = bytes(bs)
+        result = bytes(bs)
         bytes_copy_range(result, 0, self.image_buf, offset, bs)
         ## Verify on the way out, so a corrupt block is caught by the read that
         ## hits it rather than only by a later scrub.
@@ -265,16 +285,20 @@ class VFS:
         ## and for volumes with no region, so it costs nothing where there is
         ## nothing to check.
         if not self.verify_on_read:
+            self._cache_block(blk_addr, result)
             return result
         let r = self._csum_region()
         if r == nil:
+            self._cache_block(blk_addr, result)
             return result
         if blk_addr >= self.sb.csum_start_blk:
             ## Never verify the region against its own entries.
+            self._cache_block(blk_addr, result)
             return result
         let expected: Int = r.get(blk_addr)
         if expected == 0:
             ## Untracked: nothing to compare against. Not an error.
+            self._cache_block(blk_addr, result)
             return result
         let actual: Int = checksum_block(result, self.sb.checksum_algo)
         if actual != expected:
@@ -286,13 +310,35 @@ class VFS:
                 self.csum_last_reported = blk_addr
                 let msg: String = "VFS: checksum mismatch reading block " + str(blk_addr) + " (computed=" + str(actual) + " expected=" + str(expected) + ")"
                 print msg
+        self._cache_block(blk_addr, result)
         return result
 
     ## csum_error_count — Number of blocks that failed verification this mount.
     proc csum_error_count(self) -> Int:
         return self.csum_errors
 
+    proc _recache_block(self, blk_addr: Int):
+        ## Refresh a cached block from the authoritative image after it is
+        ## written. Only blocks that were already cached are refreshed: those
+        ## are the ones about to be read again (B-tree nodes), and adding
+        ## every data block would evict them. Copying the block prevents the
+        ## cache from aliasing a caller-owned buffer.
+        if self.block_cache == nil:
+            return
+        let bs = self._init_block_size()
+        let off = blk_addr * bs
+        if off + bs <= bytes_len(self.image_buf):
+            let copy: Bytes = bytes(bs)
+            bytes_copy_range(copy, 0, self.image_buf, off, bs)
+            self._cache_block(blk_addr, copy)
+        else:
+            self._cache_block(blk_addr, self._read_block_from_file(blk_addr))
+
     proc _write_block(self, blk_addr: Int, data: Bytes, off_in_block: Int = 0):
+        let cache_key: String = str(blk_addr)
+        let was_cached: Bool = self.block_cache != nil and dict_has(self.block_cache, cache_key)
+        if was_cached:
+            dict_delete(self.block_cache, cache_key)
         ## Write `data` into a block, starting `off_in_block` bytes into it.
         ##
         ## The offset matters for any partial write landing mid-block. A 16-byte patch
@@ -318,6 +364,10 @@ class VFS:
                     piece = merged
                 self._write_block_to_file(blk_addr, piece)
             self._record_csum(blk_addr)
+            if was_cached:
+                ## This path bypassed image_buf, which may still hold the old
+                ## block, so take the refreshed copy from the file itself.
+                self._cache_block(blk_addr, self._read_block_from_file(blk_addr))
             return
         self._ensure_image_size(offset + bytes_len(data))
         ## One memmove instead of a per-byte set loop, for the same reason as the
@@ -339,6 +389,8 @@ class VFS:
         ## block that was never wrong. Reading back what was really written
         ## costs one block copy and cannot disagree with the disk.
         self._record_csum(blk_addr)
+        if was_cached:
+            self._recache_block(blk_addr)
 
     ## _csum_region — The checksum region for this volume, or nil if it has none.
     ## Built once and cached; a volume formatted before the region existed has
@@ -981,6 +1033,10 @@ class VFS:
         ## Every path that changes an inode's content must call
         ## _invalidate_content().
         self.content_cache = {}
+        ## Block cache: verified block content, invalidated by _write_block().
+        ## 512 blocks is 2 MiB, enough for the metadata nodes a traversal touches
+        ## and the data blocks of a small working set.
+        self.block_cache = {}
         return true
 
     ## ino_path_cache — reverse map ino → cached path for FUSE operations
@@ -1773,11 +1829,8 @@ class VFS:
         let to_read: Int = size
         if to_read > avail:
             to_read = avail
-        let result: Bytes = bytes()
-        var i: Int = 0
-        while i < to_read:
-            bytes_push(result, bytes_get(data, f.pos + i))
-            i = i + 1
+        let result: Bytes = bytes(to_read)
+        bytes_copy_range(result, 0, data, f.pos, to_read)
         f.pos = f.pos + to_read
         return result
 
@@ -1902,7 +1955,7 @@ class VFS:
         ## extents yet may still become inline if it is small.
         var has_extents = false
         if self.extent != nil:
-            has_extents = len(self.extent._collect_extents(f.ino)) > 0
+            has_extents = self.extent.has_extents(f.ino)
         ## Inline payloads are hex, so N bytes occupy 2N characters and
         ## INLINE_DATA_MAX bounds N at half that. Testing the byte count instead
         ## meant set_inline_data() refused anything past 3400 bytes -- and its
@@ -1969,7 +2022,6 @@ class VFS:
             ## count as written, and the inode's size was set to the full length.
             ## Nothing reported an error: the data was simply gone, and a
             ## subsequent read returned a short file.
-            self.txmgr.begin()
             let bs = self._init_block_size()
             var placed = 0
             var failed = false
@@ -2022,11 +2074,8 @@ class VFS:
                     phys_blk = alloc_info["physical_blk"]
                     alloc_nid = alloc_info["nid"]
                     allocated_new = true
-                let chunk = bytes()
-                var c = 0
-                while c < chunk_len:
-                    bytes_push(chunk, bytes_get(data, placed + c))
-                    c = c + 1
+                let chunk: Bytes = bytes(chunk_len)
+                bytes_copy_range(chunk, 0, data, placed, chunk_len)
                 ## Where in the block this chunk belongs, not always the start.
                 var chunk_off: Int = 0
                 if existing != nil:
@@ -2069,7 +2118,11 @@ class VFS:
                 ## block as the canonical home for content that is really a prefix
                 ## of something longer.
                 if chunk_len == bs and chunk_off == 0:
-                    let existing_addr = self.dedup.check_inline(chunk)
+                    ## Hash once: the check and the registration below both need
+                    ## the same fingerprint, and hashing a block walks all 4096
+                    ## bytes in the interpreter.
+                    let chunk_fp: String = self.dedup.compute_fingerprint(chunk)
+                    let existing_addr = self.dedup.check_fp(chunk_fp)
                     if existing_addr >= 0 and existing_addr != phys_blk:
                         ## This allocation was made to hold content that turns out
                         ## to exist already, so hand it back rather than writing to
@@ -2086,7 +2139,7 @@ class VFS:
                         allocated_new = false
                         self.dedup.inc_ref(existing_addr)
                     else:
-                        self.dedup.add_fingerprint(chunk, phys_blk)
+                        self.dedup.add_fp(chunk_fp, phys_blk)
 
                 self._write_block(phys_blk, chunk, chunk_off)
                 ## Copy-on-write first, and this ordering is load-bearing. A
@@ -2115,7 +2168,6 @@ class VFS:
                 placed = placed + chunk_len
 
             if failed:
-                self.txmgr.abort()
                 return -1
             ## A write can only extend a file, never shrink it. `new_size` is
             ## f.pos + written, so assigning it directly truncated the file
@@ -2124,7 +2176,6 @@ class VFS:
             ## the underlying blocks still held the other 8178.
             if new_size > inode_obj.size:
                 inode_obj.size = new_size
-            self.txmgr.commit()
         self.inode.update_inode(f.ino)
         ## The cached copy of this inode's content is now wrong.
         self._invalidate_content(f.ino)
@@ -2421,9 +2472,7 @@ class VFS:
         ## rewritten yields nothing, which is how the first version of this fix
         ## managed to free no blocks at all.
         let candidates: Dict = self._block_set_in(ino, hole_start, hole_end)
-        self.txmgr.begin()
         self.extent.punch_hole(ino, hole_start, hole_end - hole_start)
-        self.txmgr.commit()
         ## The mapping is gone; the blocks it named were not, so the segment
         ## bitmap kept calling them live and they were never reusable.
         let keep: Dict = self._block_set_in(ino, 0, 0x7FFFFFFF)
@@ -2720,11 +2769,7 @@ class VFS:
         ## surviving data was not merely misplaced, it was unreachable.
         ##
         ## Sparse regions read as zeroes, which is what a hole means.
-        var result = bytes()
-        var pre = 0
-        while pre < size:
-            bytes_push(result, 0)
-            pre = pre + 1
+        let result: Bytes = bytes(size)
         for ext in extents:
             ## Walk whole blocks, taking only the bytes this extent covers.
             ##
@@ -2749,10 +2794,11 @@ class VFS:
                 if dst + take > size:
                     take = size - dst
                 let blk_data = self._read_block(blk)
-                var i = 0
-                while i < take and i < bytes_len(blk_data):
-                    bytes_set(result, dst + i, bytes_get(blk_data, i))
-                    i = i + 1
+                var copy_len: Int = take
+                if copy_len > bytes_len(blk_data):
+                    copy_len = bytes_len(blk_data)
+                if copy_len > 0:
+                    bytes_copy_range(result, dst, blk_data, 0, copy_len)
                 remaining = remaining - take
                 dst = dst + take
                 blk = blk + 1
