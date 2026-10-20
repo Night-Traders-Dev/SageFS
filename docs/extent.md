@@ -32,6 +32,7 @@ Manages an inode's extents, keeping them sorted and merged.
 | `lookup_extent(file_offset) -> Extent` | Find the extent covering an offset (or nil) |
 | `truncate(new_size)` | Drop/trim extents past a new file size |
 | `punch_hole(offset, length)` | Remove or split extents within a hole range |
+| `replace_block(ino, file_offset, new_block_addr)` | Re-point the block covering `file_offset`, splitting prefix/suffix |
 
 ### `ExtentAllocator`
 
@@ -45,6 +46,11 @@ Coordinates with the [BlockAllocator](allocator.md) to request contiguous runs.
 
 - **Insert** attempts to merge with the left and right neighbors when both the logical offsets and physical addresses are contiguous (subject to `MAX_EXTENT_LEN`).
 - **Punch-hole** handles four cases: full swallow, overlap-start, overlap-end, and mid-extent split (producing two extents).
+- **Copy-on-write** must not call `insert_extent()` on a shared run's first block.
+  The run is keyed at exactly that offset, so the insert deletes the whole run and
+  replaces it with one block, losing every later mapping. `replace_block()` deletes
+  the run and reinserts prefix, replacement and suffix, so only the touched block
+  is re-pointed.
 
 ## Related
 

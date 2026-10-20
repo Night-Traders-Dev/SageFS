@@ -1961,6 +1961,9 @@ class VFS:
                 ## Set when phys_blk moved to a different block than the extent
                 ## named, which is what makes the extent need rewriting.
                 var wrote_cow = false
+                ## A dedup hit on a block this file did not have mapped yet (an
+                ## append or a hole) needs a new extent record, not a replacement.
+                var mapped_dedup_new = false
                 let existing = self.extent.lookup_extent(f.ino, target_off)
                 if existing != nil:
                     ## Which block inside that extent does this offset land in?
@@ -2036,7 +2039,10 @@ class VFS:
                         phys_blk = existing_addr
                         ## The extent below has to name the shared block, not the
                         ## one this file was going to use.
-                        wrote_cow = true
+                        if existing != nil:
+                            wrote_cow = true
+                        else:
+                            mapped_dedup_new = true
                         allocated_new = false
                         self.dedup.inc_ref(existing_addr)
                     else:
@@ -2052,7 +2058,12 @@ class VFS:
                 ## zero bytes -- the edit looked applied and the rest of the block
                 ## looked empty, with nothing reporting a problem.
                 if wrote_cow:
-                    self.extent.insert_extent(f.ino, f.pos + placed - chunk_off, phys_blk, bs)
+                    ## Split the extent before re-pointing this block. A first-block
+                    ## copy-on-write over a multi-block run has to keep the rest of
+                    ## the run mapped; insert_extent() would delete the run record.
+                    self.extent.replace_block(f.ino, f.pos + placed - chunk_off, phys_blk)
+                elif mapped_dedup_new:
+                    self.extent.insert_extent(f.ino, f.pos + placed, phys_blk, chunk_len)
                 elif allocated_new:
                     ## Length is in bytes, not blocks: end_offset() is
                     ## file_offset + length, so passing 1 described every extent
@@ -2385,6 +2396,107 @@ class VFS:
         ## anything cached for this inode is stale.
         self._invalidate_content(ino)
         return true
+
+    ## Flags a reflink destination may inherit. Storage-describing bits are
+    ## deliberately absent: inline-ness is decided by how the destination's bytes
+    ## were stored, and a compressed source is decoded before an inline copy.
+    ## Immutable and append-only are access policies of the original inode, not
+    ## properties of its bytes, so a new file does not take them on.
+    proc _reflink_inherited_flags(self, src_obj, dst_obj) -> Int:
+        let inherited: Int = inode_module.INODE_FLAG_ENCRYPTED | inode_module.INODE_FLAG_NODUMP | inode_module.INODE_FLAG_NOATIME
+        var base: Int = dst_obj.flags & inode_module.INODE_FLAG_INLINE_DATA
+        return base | (src_obj.flags & inherited)
+
+    ## reflink — Create `dst_path` sharing every data block of `src_path`.
+    ##
+    ## The destination gets its own inode and directory entry, but its extent
+    ## records name the source's physical blocks, so the copy costs no data I/O.
+    ## Every shared block's dedup reference count is raised, which is what makes
+    ## the existing copy-on-write path split the mapping before an edit rather
+    ## than corrupting the other file.
+    ##
+    ## Inline files cannot share storage -- their bytes live in the inode entry --
+    ## so they are copied. A fully sparse source stays sparse. Returns the number
+    ## of block references shared, or -1 on error (missing source, existing
+    ## destination, source is not a regular file).
+    ##
+    ## Records are inserted one block at a time. A run would be correct on disk,
+    ## but the first block of a shared run is exactly the case copy-on-write has
+    ## to split, and per-block records make the ownership of each block explicit.
+    proc reflink(self, src_path: String, dst_path: String) -> Int:
+        if not self.mounted or self.extent == nil or self.inode == nil:
+            return -1
+        let src_ino: Int = self.resolve_path(src_path)
+        if src_ino == -1:
+            return -1
+        let src_obj = self.inode.get_inode(src_ino)
+        if src_obj == nil or not src_obj.is_file():
+            return -1
+        if src_path == dst_path or self.resolve_path(dst_path) != -1:
+            return -1
+        let fd: Int = self.create_file(dst_path)
+        if fd < 0:
+            return -1
+        let dst_ino: Int = self.fds[fd].ino
+        let dst_obj = self.inode.get_inode(dst_ino)
+        if dst_obj == nil:
+            self.close(fd)
+            return -1
+
+        if src_obj.is_inline():
+            ## Inline payloads are the inode entry, not blocks; a copy is the
+            ## closest honest equivalent. read_inode_data decodes compression, so
+            ## the destination stores plain bytes and must not inherit that flag.
+            let content: Bytes = self.read_inode_data(src_ino)
+            var written: Int = 0
+            if bytes_len(content) > 0:
+                written = self.write(fd, content)
+            self.close(fd)
+            if written != bytes_len(content):
+                self.unlink(dst_path)
+                return -1
+            let copy_obj = self.inode.get_inode(dst_ino)
+            if copy_obj != nil:
+                copy_obj.mode = src_obj.mode
+                copy_obj.flags = self._reflink_inherited_flags(src_obj, copy_obj)
+                self.inode.update_inode(dst_ino)
+            self._invalidate_content(dst_ino)
+            return 0
+
+        let exts: Array = self.extent._collect_extents(src_ino)
+        if len(exts) == 0:
+            ## All holes: preserve sparseness instead of writing zero blocks.
+            dst_obj.size = src_obj.size
+            dst_obj.mode = src_obj.mode
+            dst_obj.flags = self._reflink_inherited_flags(src_obj, dst_obj)
+            self.inode.update_inode(dst_ino)
+            self.close(fd)
+            return 0
+
+        let bs: Int = self._init_block_size()
+        var shared: Int = 0
+        for ext in exts:
+            var idx: Int = 0
+            while idx < ext.length:
+                var take: Int = bs
+                if ext.length - idx < take:
+                    take = ext.length - idx
+                let phys: Int = ext.block_addr + int(idx / bs)
+                self.extent.insert_extent(dst_ino, ext.file_offset + idx, phys, take, false)
+                shared = shared + 1
+                idx = idx + bs
+        ## Rebuild the counts from the extent maps. An in-session count can be
+        ## missing a block that was only ever written partially, and a reflink of
+        ## such a block still has to look shared to copy-on-write.
+        self.dedup.reference_counts = {}
+        self._rebuild_dedup_refcounts()
+        dst_obj.size = src_obj.size
+        dst_obj.mode = src_obj.mode
+        dst_obj.flags = self._reflink_inherited_flags(src_obj, dst_obj)
+        self.inode.update_inode(dst_ino)
+        self._invalidate_content(dst_ino)
+        self.close(fd)
+        return shared
 
     proc unlink(self, path: String) -> Bool:
         let pinfo = self._lookup_in_parent(path)

@@ -57,6 +57,7 @@ class VFS:
 | unlink | `unlink(path) -> Bool` | Removes a file |
 | rmdir | `rmdir(path) -> Bool` | Removes an empty directory |
 | rename | `rename(oldpath, newpath) -> Bool` | Renames a file/directory |
+| reflink | `reflink(src, dst) -> Int` | Shares `src`'s blocks with new file `dst`; returns shared block count or -1 |
 
 ## Open Flags
 
@@ -97,6 +98,38 @@ data buffer.  This is the F2FS-style inline data path — small files up to
 
 The inode directory is written by `mkfs.sagefs` using `imgio.write_inode_entry()`
 and parsed by `VFS.mount()` using `imgio.read_inode_entries()`.
+
+## Reflink
+
+`reflink(src, dst)` creates `dst` as a new regular file whose extent records point
+at `src`'s physical blocks. No file data is read or written, so the copy cost is
+proportional to the number of blocks, not their size.
+
+1. `src` must exist, be a regular file, and `dst` must not exist.
+2. For a block-mapped source, each extent is split into per-block records on the
+   destination. Per-block records keep ownership explicit: a later write can
+   split one block without touching its neighbours.
+3. Every shared block's count in `DedupEngine` is raised. The counts are rebuilt
+   from the extent maps (`_rebuild_dedup_refcounts`) rather than incremented from
+   in-memory state, because a block written only partially may never have been
+   registered.
+4. The destination inherits the source's mode and the encryption, nodump and
+   noatime flags. Storage-describing flags are recomputed (`INLINE_DATA` depends
+   on how the destination was stored, and `COMPRESSED` is cleared because an
+   inline source is decoded before being copied) and access policies
+   (`IMMUTABLE`, `APPEND_ONLY`) are not inherited. An inline source is copied
+   rather than shared.
+5. A source with no extents but a nonzero size is copied as a sparse file: the
+   destination gets the same size and no extents, so holes stay holes.
+
+The write path checks `DedupEngine.ref_count(block) > 1` before modifying a block
+in place. When the count is higher, it copies the block and calls
+`ExtentTree.replace_block()` to re-point only that logical block. The first block
+of a multi-block run is the dangerous case: `insert_extent()` would find the run's
+own key at that offset and delete the entire run.
+
+FUSE exposes no ioctl handler, so there is no `FICLONE` request path; the offline
+`reflink_cli.sage` tool mounts the image and calls the API directly.
 
 ## Mount Workflow
 

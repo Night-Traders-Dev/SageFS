@@ -351,6 +351,40 @@ class ExtentTree:
 
         return nil
 
+    ## replace_block — Re-point the block containing `file_offset` at a new
+    ## physical block, preserving the rest of the extent.
+    ##
+    ## Copy-on-write used to call insert_extent() directly. When the edit landed
+    ## in the first block of a multi-block extent, insert_extent() found the key
+    ## at exactly that file offset -- the run's own start -- deleted the whole
+    ## run, and inserted a single-block record. Every later block in the run lost
+    ## its mapping, so editing the start of a shared 64 KiB file truncated it to
+    ## 4 KiB with no error. Splitting the extent into prefix / replacement /
+    ## suffix keeps the remaining blocks mapped.
+    proc replace_block(self, ino: Int, file_offset: Int, new_block_addr: Int) -> Bool:
+        let ext = self.lookup_extent(ino, file_offset)
+        if ext == nil or self.block_size <= 0:
+            return false
+        let bs: Int = self.block_size
+        let delta: Int = file_offset - ext.file_offset
+        let idx: Int = int(delta / bs)
+        let block_start: Int = ext.file_offset + idx * bs
+        var take: Int = bs
+        if ext.length - idx * bs < take:
+            take = ext.length - idx * bs
+        if take <= 0:
+            return false
+        let suffix_len: Int = ext.length - idx * bs - take
+        self.btree.delete(self._key(ino, ext.file_offset))
+        if block_start > ext.file_offset:
+            self.insert_extent(ino, ext.file_offset, ext.block_addr,
+                               block_start - ext.file_offset, false)
+        self.insert_extent(ino, block_start, new_block_addr, take, false)
+        if suffix_len > 0:
+            self.insert_extent(ino, block_start + take,
+                               ext.block_addr + idx + 1, suffix_len, false)
+        return true
+
     ## Replace the entire extent map for `ino` with `extents`.
     ##
     ## truncate() and punch_hole() both compute a complete replacement list and

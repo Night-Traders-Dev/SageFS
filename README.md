@@ -39,7 +39,7 @@ Status markers used below:
 | ⚠️ | implemented, but not currently called by any I/O path |
 | ❌ | stubbed, simulated, or not implemented |
 
-**Tests: 53/53 files, 1849 assertions, all passing** under the bytecode VM
+**Tests: 54/54 files, 1889 assertions, all passing** under the bytecode VM
 (`./sagemake test`). A test file that asserts nothing is reported as a failure
 rather than passing silently. The C backend compiles all 33 modules, but the assertion
 suite is run on the bytecode VM only, so a native regression would not be caught
@@ -220,7 +220,18 @@ the module loop in `Known issues` lists the command.
 
   Block-mapped files are not compressed; only inline payloads are.
 - ✅ **Bloom filter** — `bloom_filter` is a fixed `DEDUP_BLOOM_SIZE`-bit array with 7 probes. A real filter, not an exact-set `Dict`, so its memory no longer grows with the image. It is safe here only because a hit is always confirmed against the exact fingerprint table before anything is deduped, so a false positive costs one lookup. Bits are never cleared on removal: clearing one would make a still-shared fingerprint look absent to every other block sharing it, which would be a false negative and therefore corruption.
-- ❌ **Reflink copies** — not implemented
+- ✅ **Reflink copies** — `VFS.reflink()` gives a new file its own inode and
+  directory entry while pointing its extents at the source's physical blocks, so
+  the copy moves no file data. Every shared block's dedup reference count is
+  raised, which drives the existing copy-on-write path: editing either side
+  splits the mapping and copies only the touched block. Inline files are copied
+  because their bytes live in the inode entry; fully sparse files stay sparse.
+  `reflink_cli.sage` performs the operation on an offline image.
+
+  Honest limits: the FUSE bridge exposes no ioctl, so `FICLONE` / `cp --reflink`
+  cannot reach a mounted volume yet; destination extents are recorded per block
+  rather than merged into runs; and a reflink takes no snapshot, so it does not
+  interact with the snapshot block-lifetime limitation below.
 
 ### 🔐 Security
 - ✅ **AES-256-XTS** — `encrypt.sage` now implements the real cipher: AES-256
@@ -290,14 +301,16 @@ SageFS integrates Python-like readable and C-like performant SageLang to deliver
 
 - **Storage efficiency**:
   - Inline data & directories (<=3.4 KiB) — live in the I/O path
-  - Transparent compression, deduplication, RAID — defined, not yet wired in
+  - Transparent compression, deduplication and reflink copies — live in the I/O path
+  - RAID5 — real data path in `Raid5Array`; the VFS uses the engine for stats
+    only, not as its block device
 
 - **Performance**:
   - The targets listed above are aspirational; no benchmark harness has been run
     against this implementation
   - No lock-free hot paths, no io_uring
 
-- **Development**: 53 test files, 1849 assertions, 9 CLI tools
+- **Development**: 54 test files, 1889 assertions, 10 CLI tools
 
 The binary image format uses little-endian encoding with 4 KiB blocks and 512
 blocks per segment. The B+ tree is the exception: its node magic and its keys
@@ -405,7 +418,7 @@ What is missing is a working session setup.
 ### Run Tests
 
 ```bash
-# Full test suite — 53 files, 1849 assertions
+# Full test suite — 54 files, 1889 assertions
 ./sagemake test
 
 # A single file
@@ -533,7 +546,8 @@ Each component is documented under [`docs/`](docs/):
 | Inode Manager | [docs/inode.md](docs/inode.md) | File/dir metadata, inline data, block pointers |
 | CoW B+ Tree | [docs/btree.md](docs/btree.md) | Copy-on-write index for dirs, extents, snapshots |
 | Directory Manager | [docs/dir.md](docs/dir.md) | POSIX namespace, hashed dentries |
-| Extent Map | [docs/extent.md](docs/extent.md) | Extent-based allocation, hole punching |
+| Extent Map | [docs/extent.md](docs/extent.md) | Extent-based allocation, hole punching, copy-on-write splitting |
+| Reflink Copies | [docs/vfs.md](docs/vfs.md#reflink) | Shared-extent copies with copy-on-write isolation |
 | Checksum Engine | [docs/checksum.md](docs/checksum.md) | CRC32C / xxHash / SHA-256 per-block integrity |
 | Journal & Transactions | [docs/journal.md](docs/journal.md) | Write-ahead log & crash recovery |
 | fsck | [docs/fsck.md](docs/fsck.md) | Offline consistency checker (NAT ↔ SIT ↔ inode tree) |
@@ -979,7 +993,7 @@ entry points:
 | Command | What it does |
 | --- | --- |
 | `./sagemake build` | compiles the tools into `build/` |
-| `./sagemake test` | runs all 53 test files, 1849 assertions |
+| `./sagemake test` | runs all 54 test files, 1889 assertions |
 | `build/mkfs.sagefs <image> [--size MB] [--label NAME] [--block-size N] [--segment-size N] [--force]` | format an image |
 | `build/mkfs.sagefs --check <image>` | verify the magic number |
 | `sage --runtime bytecode -I src src/mount.sage <image> <mountpoint>` | mount via FUSE |
@@ -987,6 +1001,7 @@ entry points:
 | `sage --runtime bytecode -I src src/tools/defrag_cli.sage <image> <inode>` | extent report — reports only, does not defragment |
 | `sage --runtime bytecode -I src src/tools/scrub_cli.sage <image>` | currently cannot detect any mismatch |
 | `sage --runtime bytecode -I src src/tools/snapshot_cli.sage <image> <cmd>` | mount-backed snapshot create/list/delete/diff |
+| `sage --runtime bytecode -I src src/tools/reflink_cli.sage <image> <src> <dst>` | share a file's blocks with a new file (offline FICLONE equivalent) |
 | `sage --runtime bytecode -I src src/tools/dedup_cli.sage <image>` | byte-scan reporting every block as unique |
 | `sage --runtime bytecode -I src src/tools/balance_cli.sage <cmd> ...` | open member files: info/scrub/resync/step/add/remove |
 
