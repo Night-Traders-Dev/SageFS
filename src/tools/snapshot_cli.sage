@@ -16,6 +16,9 @@ proc usage():
     print "  list                List snapshots (oldest first is not guaranteed)"
     print "  delete <snap>       Delete a snapshot"
     print "  diff <a> <b>        Report changed inode numbers between two snapshots"
+    print "  ls <snap> [path]    List a directory through a snapshot's read path"
+    print "  cat <snap> <path>   Print a file's contents from a snapshot"
+    print "  stat <snap> <path>  Show a path's type, inode and size in a snapshot"
 
 proc mounted(image_path: String) -> vfs_module.VFS:
     let fs = vfs_module.VFS(image_path, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
@@ -82,6 +85,64 @@ proc cmd_diff(image_path: String, a: String, b: String) -> Bool:
     fs.unmount()
     return true
 
+proc cmd_ls(image_path: String, snap: String, path: String) -> Bool:
+    let fs = mounted(image_path)
+    if fs == nil:
+        return false
+    let reader = fs.snapshot_reader(snap)
+    if reader == nil:
+        print "Failed: snapshot '" + snap + "' has no readable roots"
+        fs.unmount()
+        return false
+    for name in reader.read_dir(path):
+        print "  " + name
+    fs.unmount()
+    return true
+
+proc cmd_cat(image_path: String, snap: String, path: String) -> Bool:
+    let fs = mounted(image_path)
+    if fs == nil:
+        return false
+    let reader = fs.snapshot_reader(snap)
+    if reader == nil:
+        print "Failed: snapshot '" + snap + "' has no readable roots"
+        fs.unmount()
+        return false
+    if not reader.exists(path):
+        print "Failed: '" + path + "' is not in snapshot '" + snap + "'"
+        fs.unmount()
+        return false
+    let data: Bytes = reader.read_file(path)
+    if len(reader.stat(path)) > 0 and reader.stat(path)["type"] == "dir":
+        print "Failed: '" + path + "' is a directory"
+        fs.unmount()
+        return false
+    print bytes_to_string(data)
+    fs.unmount()
+    return true
+
+proc cmd_stat(image_path: String, snap: String, path: String) -> Bool:
+    let fs = mounted(image_path)
+    if fs == nil:
+        return false
+    let reader = fs.snapshot_reader(snap)
+    if reader == nil:
+        print "Failed: snapshot '" + snap + "' has no readable roots"
+        fs.unmount()
+        return false
+    let info: Dict = reader.stat(path)
+    if len(dict_keys(info)) == 0:
+        print "Failed: '" + path + "' is not in snapshot '" + snap + "'"
+        fs.unmount()
+        return false
+    print "  path:  " + path
+    print "  ino:   " + str(info["ino"])
+    print "  type:  " + info["type"]
+    print "  mode:  " + str(info["mode"])
+    print "  size:  " + str(info["size"])
+    fs.unmount()
+    return true
+
 proc main(args: Array):
     if len(args) < 2:
         usage()
@@ -96,6 +157,15 @@ proc main(args: Array):
         cmd_delete(image_path, args[2])
     elif cmd == "diff" and len(args) >= 4:
         cmd_diff(image_path, args[2], args[3])
+    elif cmd == "ls" and len(args) >= 3:
+        var ls_path = "/"
+        if len(args) >= 4:
+            ls_path = args[3]
+        cmd_ls(image_path, args[2], ls_path)
+    elif cmd == "cat" and len(args) >= 4:
+        cmd_cat(image_path, args[2], args[3])
+    elif cmd == "stat" and len(args) >= 4:
+        cmd_stat(image_path, args[2], args[3])
     else:
         usage()
 

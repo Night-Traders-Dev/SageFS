@@ -48,6 +48,16 @@ class InodeTable:
         self.opened_generation = btree.current_generation
         self.writable = false
 
+    ## Start a new copy-on-write epoch. Nodes at the old generation belong to
+    ## whoever captured that root -- typically a snapshot -- and must not be
+    ## modified in place. ensure_writable() only bumps once per mount, which is
+    ## enough without snapshots, but a snapshot taken mid-session needs every
+    ## later write to copy its path.
+    proc advance_generation(self):
+        self.opened_generation = self.btree.current_generation
+        self.btree.current_generation = self.btree.current_generation + 1
+        self.writable = false
+
     proc ensure_writable(self):
         ## Advance the CoW generation, but only when something is about to change.
         ##

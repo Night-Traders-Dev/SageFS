@@ -1277,10 +1277,30 @@ class VFS:
         if snap == nil:
             return false
         self._save_snapshot_manifest()
+        ## Advance both trees past the roots just recorded. A tree engine only
+        ## copies a node whose generation differs from its current one, and the
+        ## current generation is fixed for the mount. Without this the next write
+        ## in this session would modify the very nodes the snapshot points at in
+        ## place, and the snapshot would read the new bytes.
+        self._advance_snapshot_epochs()
+        ## Snapshot data blocks are shared with the live extent map but are not
+        ## named by any live inode. Count them so the next write copies instead of
+        ## modifying the snapshot's view.
+        self._rebuild_refcounts_exact()
         return true
 
     proc create_snapshot(self, name: String) -> Bool:
         return self.create_snapshot_at(name, clock())
+
+    ## Move both CoW trees to a fresh generation after a snapshot has captured
+    ## their roots. The inode table tracks its own lazy bump, so it needs the
+    ## explicit advance rather than writing the field directly.
+    proc _advance_snapshot_epochs(self):
+        if self.extent != nil and self.extent.btree != nil:
+            let next_gen: Int = self.extent.btree.current_generation + 1
+            self.extent.btree.current_generation = next_gen
+        if self.itable != nil:
+            self.itable.advance_generation()
 
     proc list_snapshots(self) -> Array:
         if self.snapshot == nil:
@@ -1293,12 +1313,32 @@ class VFS:
         let ok = self.snapshot.delete_snapshot(self.snapshot_subvolume_name, name)
         if ok:
             self._save_snapshot_manifest()
+            ## Rotation may have dropped several snapshots inside the engine, so
+            ## recompute instead of decrementing this one snapshot's references.
+            self._rebuild_refcounts_exact()
         return ok
 
     proc diff_snapshots(self, snap1: String, snap2: String) -> Dict:
         if self.snapshot == nil:
             return {}
         return self.snapshot.diff_snapshots(self.snapshot_subvolume_name, snap1, snap2)
+
+    ## Open a read-only view rooted at a snapshot's inode and extent trees.
+    ## Returns nil when the snapshot is missing or its recorded roots cannot be
+    ## read (a record from the pre-manifest engine).
+    proc snapshot_reader(self, name: String):
+        if self.snapshot == nil or not self.mounted:
+            return nil
+        let subvol = self.snapshot.get_subvolume(self.snapshot_subvolume_name)
+        if subvol == nil:
+            return nil
+        let snap = subvol.get_snapshot(name)
+        if snap == nil:
+            return nil
+        let reader = snap_module.SnapshotReader(self, snap)
+        if not reader.valid:
+            return nil
+        return reader
 
     proc snapshot_count(self) -> Int:
         if self.snapshot == nil:
@@ -2488,8 +2528,7 @@ class VFS:
         ## Rebuild the counts from the extent maps. An in-session count can be
         ## missing a block that was only ever written partially, and a reflink of
         ## such a block still has to look shared to copy-on-write.
-        self.dedup.reference_counts = {}
-        self._rebuild_dedup_refcounts()
+        self._rebuild_refcounts_exact()
         dst_obj.size = src_obj.size
         dst_obj.mode = src_obj.mode
         dst_obj.flags = self._reflink_inherited_flags(src_obj, dst_obj)
@@ -2662,23 +2701,10 @@ class VFS:
         inode_obj.set_flag(inode_module.INODE_FLAG_COMPRESSED)
         return packed
 
-    proc read_inode_data(self, ino: Int) -> Bytes:
-        let inode_obj = self.inode.get_inode(ino)
-        if inode_obj == nil:
-            return bytes()
-        if inode_obj.is_inline():
-            ## Inline payloads are hex. Directories always were (_save_dir /
-            ## _decode_dir_data); regular files were not, and chr(0) is an empty
-            ## String, so a zero byte in a small file was dropped on the way in and
-            ## the file came back short. One persisted field, two conventions.
-            let raw: Bytes = self._hex_to_bytes(inode_obj.get_inline_data())
-            return self._decode_inline_payload(inode_obj, raw)
-        if self.content_cache != nil and dict_has(self.content_cache, str(ino)):
-            let hit = self.content_cache[str(ino)]
-            if bytes_len(hit) > 0:
-                return hit
-        let extents = self.extent._collect_extents(ino)
-        let size: Int = inode_obj.size
+    ## Materialise a block-mapped file from `ext_tree`. Shared by the live read
+    ## path and SnapshotReader, whose files live in an older extent tree.
+    proc _read_extent_data(self, ext_tree, ino: Int, size: Int) -> Bytes:
+        let extents = ext_tree._collect_extents(ino)
         if len(extents) == 0:
             return bytes()
         let bs = self._init_block_size()
@@ -2730,6 +2756,24 @@ class VFS:
                 remaining = remaining - take
                 dst = dst + take
                 blk = blk + 1
+        return result
+
+    proc read_inode_data(self, ino: Int) -> Bytes:
+        let inode_obj = self.inode.get_inode(ino)
+        if inode_obj == nil:
+            return bytes()
+        if inode_obj.is_inline():
+            ## Inline payloads are hex. Directories always were (_save_dir /
+            ## _decode_dir_data); regular files were not, and chr(0) is an empty
+            ## String, so a zero byte in a small file was dropped on the way in and
+            ## the file came back short. One persisted field, two conventions.
+            let raw: Bytes = self._hex_to_bytes(inode_obj.get_inline_data())
+            return self._decode_inline_payload(inode_obj, raw)
+        if self.content_cache != nil and dict_has(self.content_cache, str(ino)):
+            let hit = self.content_cache[str(ino)]
+            if bytes_len(hit) > 0:
+                return hit
+        let result: Bytes = self._read_extent_data(self.extent, ino, inode_obj.size)
         if self.content_cache != nil:
             ## Bound it, so a workload touching many inodes cannot grow it without
             ## limit. Evicting the oldest key is crude but correct: correctness
@@ -2781,7 +2825,69 @@ class VFS:
                 while idx < ext.length:
                     blocks[str(ext.block_addr + int(idx / bs))] = true
                     idx = idx + bs
+        let snapshot_blocks: Dict = self._snapshot_block_set()
+        for key in dict_keys(snapshot_blocks):
+            blocks[key] = true
         return blocks
+
+    ## Every block a snapshot root still needs: both B+-tree node blocks and the
+    ## data blocks named by the snapshot's extent records.
+    ##
+    ## Snapshot roots are unowned: no inode names their nodes and no extent names
+    ## the nodes of their extent tree. Without this set, unlink() and truncate()
+    ## see only the live inodes' blocks as `keep` and hand a snapshot's metadata
+    ## or file data to the next allocation.
+    proc _snapshot_block_set(self) -> Dict:
+        let blocks: Dict = {}
+        if self.snapshot == nil or self.extent == nil:
+            return blocks
+        let bs = self._init_block_size()
+        if bs <= 0:
+            return blocks
+        for snap in self.list_snapshots():
+            ## Roots recorded by the pre-manifest engine were the same speculative
+            ## block for both trees, not a real pair of roots. There is no way to
+            ## tell what they point at, so they are not walked.
+            if not snap.manifest_known:
+                continue
+            if snap.inode_root != 0:
+                let inode_engine = btree_module.BTreeEngine(self, snap.inode_root, snap.generation)
+                for b in inode_engine.all_node_blocks():
+                    blocks[str(b)] = true
+            if snap.extent_root != 0:
+                let extent_engine = btree_module.BTreeEngine(self, snap.extent_root, snap.generation)
+                for b in extent_engine.all_node_blocks():
+                    blocks[str(b)] = true
+                for pair in extent_engine.scan():
+                    let ext = extent_module.extent_from_bytes(pair["data"])
+                    var idx = 0
+                    while idx < ext.length:
+                        blocks[str(ext.block_addr + int(idx / bs))] = true
+                        idx = idx + bs
+        return blocks
+
+    ## Raise one dedup reference per block a snapshot's extent records name.
+    ##
+    ## This is what makes a write to a block shared with a snapshot copy it. The
+    ## snapshot's extent tree is a separate index and is never consulted by the
+    ## live write path, so without these references the write would land in the
+    ## snapshot's data in place.
+    proc _count_snapshot_extent_refs(self):
+        if self.snapshot == nil or self.extent == nil or self.dedup == nil:
+            return
+        let bs = self._init_block_size()
+        if bs <= 0:
+            return
+        for snap in self.list_snapshots():
+            if not snap.manifest_known or snap.extent_root == 0:
+                continue
+            let extent_engine = btree_module.BTreeEngine(self, snap.extent_root, snap.generation)
+            for pair in extent_engine.scan():
+                let ext = extent_module.extent_from_bytes(pair["data"])
+                var idx = 0
+                while idx < ext.length:
+                    self.dedup.inc_ref(ext.block_addr + int(idx / bs))
+                    idx = idx + bs
 
     ## Free the candidate blocks that nothing still maps, and drop their dedup
     ## references. `keep` is the post-change block set.
@@ -2818,6 +2924,17 @@ class VFS:
                 while idx < ext.length:
                     self.dedup.inc_ref(ext.block_addr + int(idx / bs))
                     idx = idx + bs
+        self._count_snapshot_extent_refs()
+
+    ## Recompute every reference count from the live and snapshot extent maps.
+    ## Used after taking or dropping a snapshot, where incrementing or
+    ## decrementing in place would have to know exactly which references the
+    ## snapshot added or removed -- and rotation can remove several at once.
+    proc _rebuild_refcounts_exact(self):
+        if self.dedup == nil:
+            return
+        self.dedup.reference_counts = {}
+        self._rebuild_dedup_refcounts()
 
     ## relocate_data_segment — Move every live block out of a data segment.
     ##

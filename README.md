@@ -39,7 +39,7 @@ Status markers used below:
 | ⚠️ | implemented, but not currently called by any I/O path |
 | ❌ | stubbed, simulated, or not implemented |
 
-**Tests: 54/54 files, 1889 assertions, all passing** under the bytecode VM
+**Tests: 55/55 files, 1941 assertions, all passing** under the bytecode VM
 (`./sagemake test`). A test file that asserts nothing is reported as a failure
 rather than passing silently. The C backend compiles all 33 modules, but the assertion
 suite is run on the bytecode VM only, so a native regression would not be caught
@@ -190,11 +190,24 @@ the module loop in `Known issues` lists the command.
 - ✅ **Writable clone** — `create_subvolume_from_snapshot()` creates an
   independent writable subvolume rooted at the snapshot's roots, so cloned
   volumes can diverge from it.
-- ❌ **Not a read path** — a snapshot cannot be mounted, and path resolution
-  never resolves through a snapshot's tree. Blocks shared with a snapshot are
-  not reference-counted: `fsgc` refuses to collect while any snapshot exists,
-  but `unlink` can still free inline or extent blocks a snapshot points at.
-  Snapshots are a metadata/history feature today, not a backup.
+- ✅ **Read path** — `VFS.snapshot_reader(name)` returns a `SnapshotReader`
+  that resolves paths through the snapshot's own inode and extent trees and can
+  `read_dir()`, `read_file()` and `stat()` without touching the live view. The
+  CLI exposes it as `snapshot_cli.sage <image> ls|cat|stat <snap> ...`.
+
+  Isolation is enforced in two places. Taking a snapshot advances both trees to
+  a fresh CoW generation, so the next write copies the nodes the snapshot
+  recorded. Snapshot extent references are added to the dedup counts (and
+  recomputed after create/delete/rotation), so a write to a shared data block
+  goes through copy-on-write. `_block_set_excluding()` also keeps snapshot tree
+  nodes and data blocks out of the free pool when files are unlinked or
+  truncated.
+
+  Honest limits: a snapshot still cannot be FUSE-mounted (read it through the
+  API or CLI), old snapshots without a manifest have no usable root pair, and
+  deleting a snapshot does not invalidate its now-orphaned tree blocks, so they
+  leak until reformat. The manifest is still O(bytes on disk) and capped at
+  32 KiB.
 
 ### 📦 Storage Efficiency
 - ✅ **Extent tree** — one B+ tree keyed by `(inode, type, offset)`
@@ -310,7 +323,7 @@ SageFS integrates Python-like readable and C-like performant SageLang to deliver
     against this implementation
   - No lock-free hot paths, no io_uring
 
-- **Development**: 54 test files, 1889 assertions, 10 CLI tools
+- **Development**: 55 test files, 1941 assertions, 10 CLI tools
 
 The binary image format uses little-endian encoding with 4 KiB blocks and 512
 blocks per segment. The B+ tree is the exception: its node magic and its keys
@@ -418,7 +431,7 @@ What is missing is a working session setup.
 ### Run Tests
 
 ```bash
-# Full test suite — 54 files, 1889 assertions
+# Full test suite — 55 files, 1941 assertions
 ./sagemake test
 
 # A single file
@@ -993,14 +1006,14 @@ entry points:
 | Command | What it does |
 | --- | --- |
 | `./sagemake build` | compiles the tools into `build/` |
-| `./sagemake test` | runs all 54 test files, 1889 assertions |
+| `./sagemake test` | runs all 55 test files, 1941 assertions |
 | `build/mkfs.sagefs <image> [--size MB] [--label NAME] [--block-size N] [--segment-size N] [--force]` | format an image |
 | `build/mkfs.sagefs --check <image>` | verify the magic number |
 | `sage --runtime bytecode -I src src/mount.sage <image> <mountpoint>` | mount via FUSE |
 | `sage --runtime bytecode -I src src/tools/stats_cli.sage <image>` | superblock/segment/allocator/cache summary |
 | `sage --runtime bytecode -I src src/tools/defrag_cli.sage <image> <inode>` | extent report — reports only, does not defragment |
 | `sage --runtime bytecode -I src src/tools/scrub_cli.sage <image>` | currently cannot detect any mismatch |
-| `sage --runtime bytecode -I src src/tools/snapshot_cli.sage <image> <cmd>` | mount-backed snapshot create/list/delete/diff |
+| `sage --runtime bytecode -I src src/tools/snapshot_cli.sage <image> <cmd>` | snapshot create/list/delete/diff and snapshot read path (ls/cat/stat) |
 | `sage --runtime bytecode -I src src/tools/reflink_cli.sage <image> <src> <dst>` | share a file's blocks with a new file (offline FICLONE equivalent) |
 | `sage --runtime bytecode -I src src/tools/dedup_cli.sage <image>` | byte-scan reporting every block as unique |
 | `sage --runtime bytecode -I src src/tools/balance_cli.sage <cmd> ...` | open member files: info/scrub/resync/step/add/remove |

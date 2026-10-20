@@ -5,14 +5,26 @@
 ## The trees themselves are CoW (btree.sage copies every node on the path to a
 ## write), so an old root stays readable after the live tree moves on.
 ##
-## What this does NOT do yet: provide a mount/read path rooted at a snapshot, or
-## reference-count the blocks a snapshot root still needs. A caller must not
-## treat a snapshot as a durable backup until those exist; see docs/snapshot.md.
+## SnapshotReader (below) provides a read-only path through those roots, and the
+## VFS counts snapshot extent references so a write to a shared block copies it.
+## Snapshot metadata blocks are kept out of the free pool by the VFS block-set
+## walk. Deleted snapshots leave their blocks for GC; there is no per-snapshot
+## node refcount. See docs/snapshot.md for the remaining limits.
 ##
 ## Records and manifests are persisted in the reserved segment summary area
 ## (after the segment type table), so they survive a remount.
 
 import fileio
+import btree as btree_module
+import dir as dir_module
+import extent as extent_module
+import inode as inode_module
+import inodetable as it_module
+
+## Root inode number. ROOT_INO lives in vfs.sage, which imports this module, so
+## it cannot be imported here without a cycle; the value is part of the on-disk
+## inode table, not of the VFS.
+let SNAP_ROOT_INO: Int = 1
 
 ## Marker written at the start of the snapshot manifest slot in the SSA.
 let SNAP_MAGIC: String = "SZSNAP02"
@@ -519,3 +531,149 @@ class SnapshotEngine:
         if bytes_len(payload) != n:
             return false
         return self.load_text(bytes_to_string(payload))
+
+# =============================================================================
+# Read-only snapshot view
+# =============================================================================
+
+## A read-only namespace rooted at a snapshot's recorded inode and extent trees.
+##
+## The live VFS keeps its inodes in memory and its extents in the current tree;
+## neither describes the snapshot. This class rebuilds the inode map from the
+## snapshot's inode root and reads file data through the snapshot's extent root,
+## so the same path syntax works without mutating anything.
+class SnapshotReader:
+    proc init(self, fs, snap):
+        self.fs = fs
+        self.snap = snap
+        self.valid = false
+        self.inodes = {}
+        self.dirs = {}
+        self.extent = nil
+        self.itable = nil
+        if fs == nil or snap == nil or not snap.manifest_known:
+            return
+        if snap.inode_root == 0:
+            return
+        let inode_engine = btree_module.BTreeEngine(fs, snap.inode_root, snap.generation)
+        if not inode_engine.root_is_readable():
+            return
+        self.itable = it_module.InodeTable(inode_engine)
+        let entries = self.itable.scan()
+        var i = 0
+        while i < len(entries):
+            let e = entries[i]
+            let obj = inode_module.SageFSInode(e["ino"], 0, e["mode"])
+            obj.inline_data = e["data"]
+            obj.flags = e["flags"]
+            if len(e["data"]) > 0:
+                obj.set_flag(inode_module.INODE_FLAG_INLINE_DATA)
+            else:
+                obj.clear_flag(inode_module.INODE_FLAG_INLINE_DATA)
+            obj.size = e["size"]
+            self.inodes[str(e["ino"])] = obj
+            i = i + 1
+        if not dict_has(self.inodes, str(SNAP_ROOT_INO)):
+            return
+        let extent_engine = btree_module.BTreeEngine(fs, snap.extent_root, snap.generation)
+        self.extent = extent_module.ExtentTree(extent_engine, fs._init_block_size())
+        ## Normalise the root listing once. Directories are decoded on demand
+        ## below, but the root was the one case the VFS loader special-cased, and
+        ## getting it wrong made an otherwise intact snapshot look empty.
+        let root_dir = self._get_dir(SNAP_ROOT_INO)
+        if root_dir == nil:
+            return
+        self.valid = true
+
+    proc _inode(self, ino: Int):
+        if not dict_has(self.inodes, str(ino)):
+            return nil
+        return self.inodes[str(ino)]
+
+    proc read_inode_data(self, ino: Int) -> Bytes:
+        let obj = self._inode(ino)
+        if obj == nil:
+            return bytes()
+        if obj.is_inline():
+            let raw: Bytes = self.fs._hex_to_bytes(obj.get_inline_data())
+            return self.fs._decode_inline_payload(obj, raw)
+        return self.fs._read_extent_data(self.extent, ino, obj.size)
+
+    proc _get_dir(self, ino: Int):
+        if dict_has(self.dirs, str(ino)):
+            return self.dirs[str(ino)]
+        let obj = self._inode(ino)
+        if obj == nil or not obj.is_dir():
+            return nil
+        let dm = dir_module.DirManager()
+        if not dm.deserialize(self.read_inode_data(ino)):
+            return nil
+        self.dirs[str(ino)] = dm
+        return dm
+
+    proc resolve(self, path: String) -> Int:
+        if not self.valid:
+            return -1
+        if path == "/" or path == "":
+            return SNAP_ROOT_INO
+        let parts: Array = self.fs.split_path(path)
+        var current: Int = SNAP_ROOT_INO
+        for part in parts:
+            let dm = self._get_dir(current)
+            if dm == nil:
+                return -1
+            let next_ino: Int = dm.lookup(part)
+            if next_ino == -1:
+                return -1
+            current = next_ino
+        return current
+
+    proc exists(self, path: String) -> Bool:
+        return self.resolve(path) != -1
+
+    proc read_dir(self, path: String) -> Array:
+        var out: Array = []
+        let ino: Int = self.resolve(path)
+        if ino == -1:
+            return out
+        let dm = self._get_dir(ino)
+        if dm == nil:
+            return out
+        push(out, ".")
+        push(out, "..")
+        for d in dm.read_dir():
+            push(out, d.name)
+        return out
+
+    proc read_file(self, path: String) -> Bytes:
+        let ino: Int = self.resolve(path)
+        if ino == -1:
+            return bytes()
+        let obj = self._inode(ino)
+        if obj == nil or obj.is_dir():
+            return bytes()
+        return self.read_inode_data(ino)
+
+    proc stat(self, path: String) -> Dict:
+        let ino: Int = self.resolve(path)
+        if ino == -1:
+            return {}
+        let obj = self._inode(ino)
+        if obj == nil:
+            return {}
+        var kind = "file"
+        if obj.is_dir():
+            kind = "dir"
+        return {"ino": ino, "size": obj.size, "mode": obj.mode, "type": kind}
+
+    proc snapshot_name(self) -> String:
+        return self.snap.name
+
+    proc generation(self) -> Int:
+        return self.snap.generation
+
+    proc inode_root(self) -> Int:
+        return self.snap.inode_root
+
+    proc extent_root(self) -> Int:
+        return self.snap.extent_root

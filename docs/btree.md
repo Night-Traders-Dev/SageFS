@@ -53,6 +53,8 @@ A Copy-on-Write B+ tree is the core index structure for SageFS. It backs directo
 | `read_node(block_addr) -> BTreeNode` | Load a node from disk |
 | `write_node(node)` | Persist a node |
 | `cow_node(node) -> BTreeNode` | Clone a node to a new block for CoW |
+| `scan() -> Array` | Every `{key, data}` pair in key order |
+| `all_node_blocks() -> Array` | Every node block under the root (snapshot lifetime protection) |
 
 ## CoW Insert Flow
 
@@ -65,6 +67,12 @@ A Copy-on-Write B+ tree is the core index structure for SageFS. It backs directo
 ## Snapshots
 
 Cloning the root pointer yields an independent, writable tree that shares all unchanged nodes with the original — the foundation for the Phase 4 snapshot engine.
+
+A tree engine fixes `current_generation` for the duration of a mount, so copying
+nodes only happens when a node's generation differs. A snapshot taken
+mid-session is only isolated if the live engine advances its generation before
+the next write; `VFS._advance_snapshot_epochs()` does that for both the inode
+and extent trees.
 
 ## Related
 

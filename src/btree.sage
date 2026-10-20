@@ -509,6 +509,25 @@ class BTreeEngine:
             self.collect_leaves(child, out)
             i = i + 1
 
+    proc collect_node_blocks(self, node, out: Array):
+        ## Append every node block under `node`, root included. Snapshot roots are
+        ## the only record of their own tree, so anything protecting them from
+        ## being handed out to a new file has to walk these physical addresses.
+        push(out, node.block_addr)
+        if node.is_leaf:
+            return
+        var i: Int = 0
+        while i < len(node.pointers):
+            self.collect_node_blocks(self.read_node(node.pointers[i].block_addr), out)
+            i = i + 1
+
+    proc all_node_blocks(self) -> Array:
+        var out: Array = []
+        if self.root_block == 0:
+            return out
+        self.collect_node_blocks(self.read_node(self.root_block), out)
+        return out
+
     proc scan(self) -> Array:
         ## Return every (key, data) pair in the tree, in ascending key order.
         ##
