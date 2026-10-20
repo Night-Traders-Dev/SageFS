@@ -338,6 +338,177 @@ proc test_scrub_two_failures():
     check("rebuild reports the refusal", rb["failed"], 1)
     check("rebuild wrote nothing", rb["rebuilt"], 0)
 
+proc test_resync_rewrites_all_parity():
+    let r = make_striped(3, 16, 3)
+    var s: Int = 0
+    while s < 3:
+        r.write_stripe(s, [pattern(s * 2 + 31, 16), pattern(s * 2 + 32, 16)])
+        s = s + 1
+    ## Damage one parity block, then resync. Unlike scrub(repair), resync must
+    ## rewrite every stripe even when its parity is already correct.
+    fileio.write_at(r.paths[r.parity_device(1)], 16, bytes(16))
+    let res = r.resync()
+    check("resync covers every stripe", res["stripes"], 3)
+    check("resync rewrites every stripe", res["rewritten"], 3)
+    check("resync has no failures", res["failed"], 0)
+    check_bool("resync complete", res["complete"])
+    check_bool("array clean after resync", r.scrub(false)["clean"])
+
+proc test_scrub_range_is_incremental():
+    let r = make_striped(3, 16, 5)
+    var s: Int = 0
+    while s < 5:
+        r.write_stripe(s, [pattern(s * 2 + 41, 16), pattern(s * 2 + 42, 16)])
+        s = s + 1
+    fileio.write_at(r.paths[r.parity_device(4)], 4 * 16, bytes(16))
+    let first = r.scrub_range(0, 2, false)
+    check("first slice starts at zero", first["from"], 0)
+    check("first slice ends at two", first["to"], 2)
+    check("first slice finds nothing", first["mismatches"], 0)
+    check_bool("first slice is not the end", not first["done"])
+    let second = r.scrub_range(first["next_stripe"], 2, false)
+    check("second slice resumes", second["from"], 2)
+    check("second slice finds nothing", second["mismatches"], 0)
+    let last = r.scrub_range(second["next_stripe"], 2, false)
+    check("last slice reaches the end", last["to"], 5)
+    check_bool("last slice done", last["done"])
+    check("last slice finds the damage", last["mismatches"], 1)
+    let fixed = r.scrub_range(4, 1, true)
+    check("range repair fixes the stripe", fixed["repaired"], 1)
+    check_bool("array clean after ranged repair", r.scrub(false)["clean"])
+
+proc read_all_data(r: raid.Raid5Array, stripes: Int) -> Array:
+    var out: Array = []
+    var s: Int = 0
+    while s < stripes:
+        let blocks: Array = r.read_stripe(s, [])
+        var j: Int = 0
+        while j < len(blocks):
+            push(out, blocks[j])
+            j = j + 1
+        s = s + 1
+    return out
+
+proc test_add_device_restripes_in_place():
+    let r = make_striped(3, 16, 6)
+    var s: Int = 0
+    while s < 6:
+        r.write_stripe(s, [pattern(s * 2 + 51, 16), pattern(s * 2 + 52, 16)])
+        s = s + 1
+    let extra: String = "/tmp/sagefs_raid_extra.img"
+    sys.exec("rm -f " + extra)
+    fileio.write_at(extra, 0, bytes(16 * 6))
+    let res = r.add_device(extra)
+    check_bool("add_device succeeds", res["ok"])
+    check("add_device moves all old blocks", res["moved"], 12)
+    check("add_device zero-fills new capacity", res["zeroed_blocks"], 6)
+    check("geometry has four devices", r.device_count, 4)
+    check("data width grew", r.data_width, 3)
+    check("new capacity is six stripes", r.stripe_count() * r.data_width, 18)
+    var ok: Bool = true
+    var L: Int = 0
+    while L < 12:
+        let so: Int = int(L / 2)
+        let j: Int = L % 2
+        let expect: Bytes = pattern(so * 2 + j + 51, 16)
+        let sn: Int = int(L / 3)
+        let jn: Int = L % 3
+        let blocks: Array = r.read_stripe(sn, [])
+        if len(blocks) != 3 or not bytes_equal(blocks[jn], expect):
+            ok = false
+        L = L + 1
+    check_bool("all old data readable under the wider layout", ok)
+    var fresh_zero: Bool = true
+    let tail: Array = r.read_stripe(4, [])
+    var t: Int = 0
+    while t < len(tail):
+        if not bytes_equal(tail[t], bytes(16)):
+            fresh_zero = false
+        t = t + 1
+    check_bool("new capacity reads back as zeroes", fresh_zero)
+    check_bool("array clean after growth", r.scrub(false)["clean"])
+    check_bool("duplicate add refused", not r.add_device(extra)["ok"])
+
+proc test_remove_device_refuses_without_force():
+    let r = make_striped(4, 16, 6)
+    var s: Int = 0
+    while s < 6:
+        r.write_stripe(s, [pattern(s * 3 + 61, 16), pattern(s * 3 + 62, 16),
+                           pattern(s * 3 + 63, 16)])
+        s = s + 1
+    let res = r.remove_device(1, false)
+    check_bool("removal without room is refused", not res["ok"])
+    check("refusal reports the capacity", res["capacity_blocks"], 12)
+    check("refusal reports the lost blocks", res["truncated_blocks"], 6)
+    check("refused removal leaves geometry alone", r.device_count, 4)
+
+proc test_remove_device_shrinks_with_force():
+    let r = make_striped(4, 16, 6)
+    var s: Int = 0
+    while s < 6:
+        r.write_stripe(s, [pattern(s * 3 + 71, 16), pattern(s * 3 + 72, 16),
+                           pattern(s * 3 + 73, 16)])
+        s = s + 1
+    let res = r.remove_device(1, true)
+    check_bool("forced removal succeeds", res["ok"])
+    check("forced removal migrates the surviving capacity", res["moved"], 12)
+    check("forced removal truncates the rest", res["truncated_blocks"], 6)
+    check("geometry has three devices", r.device_count, 3)
+    check("data width shrank", r.data_width, 2)
+    var ok: Bool = true
+    var L: Int = 0
+    while L < 12:
+        let so: Int = int(L / 3)
+        let j: Int = L % 3
+        let expect: Bytes = pattern(so * 3 + j + 71, 16)
+        let sn: Int = int(L / 2)
+        let jn: Int = L % 2
+        let blocks: Array = r.read_stripe(sn, [])
+        if len(blocks) != 2 or not bytes_equal(blocks[jn], expect):
+            ok = false
+        L = L + 1
+    check_bool("surviving data readable after shrink", ok)
+    check_bool("array clean after shrink", r.scrub(false)["clean"])
+
+proc test_remove_device_keeps_all_when_survivors_are_big():
+    ## The smallest member sets capacity. Removing it when the survivors have
+    ## more room must keep every block and zero-fill only the new tail.
+    var paths: Array = []
+    let sizes: Array = [6, 10, 10, 10]
+    var i: Int = 0
+    while i < 4:
+        let p: String = "/tmp/sagefs_raid_test_" + str(i) + ".img"
+        sys.exec("rm -f " + p)
+        fileio.write_at(p, 0, bytes(16 * sizes[i]))
+        push(paths, p)
+        i = i + 1
+    let r = raid.Raid5Array(paths, 16)
+    var s: Int = 0
+    while s < 6:
+        r.write_stripe(s, [pattern(s * 3 + 81, 16), pattern(s * 3 + 82, 16),
+                           pattern(s * 3 + 83, 16)])
+        s = s + 1
+    let res = r.remove_device(0, false)
+    check_bool("removal with spare room succeeds", res["ok"])
+    check("removal keeps every old block", res["moved"], 18)
+    check("removal truncates nothing", res["truncated_blocks"], 0)
+    check("removal zero-fills the new tail", res["zeroed_blocks"], 2)
+    var ok: Bool = true
+    var L: Int = 0
+    while L < 18:
+        let so: Int = int(L / 3)
+        let j: Int = L % 3
+        let expect: Bytes = pattern(so * 3 + j + 81, 16)
+        let sn: Int = int(L / 2)
+        let jn: Int = L % 2
+        let blocks: Array = r.read_stripe(sn, [])
+        if len(blocks) != 2 or not bytes_equal(blocks[jn], expect):
+            ok = false
+        L = L + 1
+    check_bool("all data survived the smallest-device removal", ok)
+    check("capacity is the new minimum width", r.stripe_count() * r.data_width, 20)
+    check_bool("array clean after non-truncating removal", r.scrub(false)["clean"])
+
 proc cleanup():
     var i: Int = 0
     while i < 8:
@@ -347,6 +518,7 @@ proc cleanup():
         i = i + 1
     sys.exec("rm -f /tmp/sagefs_raid_missing.img /tmp/sagefs_raid_missing2.img")
     sys.exec("rm -f /tmp/sagefs_raid_rebuild.img /tmp/sagefs_raid_rebuild2.img")
+    sys.exec("rm -f /tmp/sagefs_raid_extra.img")
 
 proc main():
     print("=== SageFS RAID Tests ===")
@@ -368,6 +540,12 @@ proc main():
     test_scrub_rebuilds_missing_device()
     test_rebuild_device()
     test_scrub_two_failures()
+    test_resync_rewrites_all_parity()
+    test_scrub_range_is_incremental()
+    test_add_device_restripes_in_place()
+    test_remove_device_refuses_without_force()
+    test_remove_device_shrinks_with_force()
+    test_remove_device_keeps_all_when_survivors_are_big()
     cleanup()
     print("")
     print("Results: " + str(TESTS_PASSED) + "/" + str(TESTS_RUN) + " passed")

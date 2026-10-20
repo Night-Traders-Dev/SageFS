@@ -218,8 +218,51 @@ class Raid5Array:
         return self.device_count >= 3 and self.block_size > 0
 
     proc parity_device(self, stripe: Int) -> Int:
-        let d: Int = self.device_count
+        return self._parity_device_n(stripe, self.device_count)
+
+    proc _parity_device_n(self, stripe: Int, device_count: Int) -> Int:
+        let d: Int = device_count
+        if d <= 0:
+            return -1
         return ((d - 1 - stripe) % d + d) % d
+
+    ## _data_device — Physical device holding data slot `index` of `stripe`.
+    ##
+    ## Data slots are filled in ascending device order, skipping whichever device
+    ## holds that stripe's parity. Returns -1 if the slot does not exist.
+    proc _data_device(self, stripe: Int, index: Int, device_count: Int) -> Int:
+        if index < 0:
+            return -1
+        let pd: Int = self._parity_device_n(stripe, device_count)
+        var dev: Int = 0
+        var pos: Int = 0
+        while dev < device_count:
+            if dev != pd:
+                if pos == index:
+                    return dev
+                pos = pos + 1
+            dev = dev + 1
+        return -1
+
+    proc _whole_blocks(self, path: String) -> Int:
+        let sz: Int = fileio.size_of(path)
+        if sz < 0 or self.block_size <= 0:
+            return -1
+        return int(sz / self.block_size)
+
+    ## True when every member exists and has at least `stripes` full blocks.
+    ## Reshape reads every device, so a short or missing one has to be refused
+    ## rather than silently padded with zeroes.
+    proc healthy(self, stripes: Int) -> Bool:
+        if not self.usable():
+            return false
+        var i: Int = 0
+        while i < len(self.paths):
+            let blocks: Int = self._whole_blocks(self.paths[i])
+            if blocks < 0 or blocks < stripes:
+                return false
+            i = i + 1
+        return true
 
     proc _is_parity(self, device: Int, stripe: Int) -> Bool:
         return device == self.parity_device(stripe)
@@ -404,6 +447,78 @@ class Raid5Array:
             return 0
         return count
 
+    ## _scrub_stripe — Check (and optionally repair) exactly one stripe.
+    ##
+    ## Shared by the whole-array scrub and by scrub_range(), so an incremental
+    ## background pass examines a stripe with the same rules as a full pass.
+    proc _scrub_stripe(self, s: Int, repair: Bool) -> Dict:
+        let pd: Int = self.parity_device(s)
+        var failed: Array = []
+        var data_blocks: Array = []
+        var stored_parity: Bytes = bytes()
+        var dev: Int = 0
+        while dev < self.device_count:
+            let blk: Bytes = fileio.read_at(self.paths[dev], s * self.block_size, self.block_size)
+            if bytes_len(blk) != self.block_size:
+                push(failed, dev)
+            else:
+                if dev == pd:
+                    stored_parity = blk
+                else:
+                    push(data_blocks, blk)
+            dev = dev + 1
+        if len(failed) > 1:
+            return {"mismatches": 0, "repaired": 0, "unrecoverable": 1}
+        if len(failed) == 1:
+            if not repair:
+                return {"mismatches": 1, "repaired": 0, "unrecoverable": 0}
+            let rec: Bytes = self.reconstruct(s, failed)
+            if bytes_len(rec) == self.block_size and fileio.write_at(self.paths[failed[0]], s * self.block_size, rec) >= 0:
+                return {"mismatches": 1, "repaired": 1, "unrecoverable": 0}
+            return {"mismatches": 1, "repaired": 0, "unrecoverable": 1}
+        let want: Bytes = parity_bytes(data_blocks)
+        if bytes_equal(want, stored_parity):
+            return {"mismatches": 0, "repaired": 0, "unrecoverable": 0}
+        if repair:
+            if fileio.write_at(self.paths[pd], s * self.block_size, want) >= 0:
+                return {"mismatches": 1, "repaired": 1, "unrecoverable": 0}
+            return {"mismatches": 1, "repaired": 0, "unrecoverable": 1}
+        return {"mismatches": 1, "repaired": 0, "unrecoverable": 0}
+
+    ## scrub_range — Check a bounded slice of the array.
+    ##
+    ## A whole-array scrub holds the caller for as long as the array is large.
+    ## This is the same work split into slices, so a driver can scan a little,
+    ## do other I/O, and resume at `next_stripe`. `done` is true once the range
+    ## reaches the end.
+    proc scrub_range(self, start: Int, count: Int, repair: Bool = false) -> Dict:
+        var stripes: Int = self.stripe_count()
+        if start < 0:
+            start = 0
+        var end: Int = start + count
+        if count < 0 or end > stripes:
+            end = stripes
+        var mismatches: Int = 0
+        var repaired: Int = 0
+        var unrecoverable: Int = 0
+        var s: Int = start
+        while s < end:
+            let r = self._scrub_stripe(s, repair)
+            mismatches = mismatches + r["mismatches"]
+            repaired = repaired + r["repaired"]
+            unrecoverable = unrecoverable + r["unrecoverable"]
+            s = s + 1
+        return {
+            "from": start,
+            "to": end,
+            "next_stripe": end,
+            "done": end >= stripes,
+            "mismatches": mismatches,
+            "repaired": repaired,
+            "unrecoverable": unrecoverable,
+            "clean": mismatches == 0 and unrecoverable == 0
+        }
+
     ## scrub — Walk every stripe and compare the stored parity with parity
     ## recomputed from the data blocks.
     ##
@@ -427,41 +542,10 @@ class Raid5Array:
         stripes = self.stripe_count()
         var s: Int = 0
         while s < stripes:
-            let pd: Int = self.parity_device(s)
-            var failed: Array = []
-            var data_blocks: Array = []
-            var stored_parity: Bytes = bytes()
-            var dev: Int = 0
-            while dev < self.device_count:
-                let blk: Bytes = fileio.read_at(self.paths[dev], s * self.block_size, self.block_size)
-                if bytes_len(blk) != self.block_size:
-                    push(failed, dev)
-                else:
-                    if dev == pd:
-                        stored_parity = blk
-                    else:
-                        push(data_blocks, blk)
-                dev = dev + 1
-            if len(failed) > 1:
-                unrecoverable = unrecoverable + 1
-            else:
-                if len(failed) == 1:
-                    mismatches = mismatches + 1
-                    if repair:
-                        let rec: Bytes = self.reconstruct(s, failed)
-                        if bytes_len(rec) == self.block_size and fileio.write_at(self.paths[failed[0]], s * self.block_size, rec) >= 0:
-                            repaired = repaired + 1
-                        else:
-                            unrecoverable = unrecoverable + 1
-                else:
-                    let want: Bytes = parity_bytes(data_blocks)
-                    if not bytes_equal(want, stored_parity):
-                        mismatches = mismatches + 1
-                        if repair:
-                            if fileio.write_at(self.paths[pd], s * self.block_size, want) >= 0:
-                                repaired = repaired + 1
-                            else:
-                                unrecoverable = unrecoverable + 1
+            let r = self._scrub_stripe(s, repair)
+            mismatches = mismatches + r["mismatches"]
+            repaired = repaired + r["repaired"]
+            unrecoverable = unrecoverable + r["unrecoverable"]
             s = s + 1
         return {
             "stripes": stripes,
@@ -519,6 +603,332 @@ class Raid5Array:
             "failed": failed,
             "complete": rebuilt == stripes and failed == 0
         }
+
+    ## resync — Recompute every stripe's parity from its data blocks and write
+    ## it back, whether or not the old parity matched.
+    ##
+    ## This is the operation a RAID controller performs after an unclean
+    ## shutdown: the data is assumed authoritative, parity is assumed stale.
+    ## Unlike scrub(), a matching parity block is still rewritten, and unlike
+    ## scrub(repair=true) a missing data block is not reconstructed -- resync
+    ## cannot tell a missing block from one that should be there, so it refuses
+    ## that stripe and reports it as failed.
+    proc resync(self) -> Dict:
+        var stripes: Int = 0
+        var rewritten: Int = 0
+        var failed: Int = 0
+        if not self.usable():
+            return {"stripes": 0, "rewritten": 0, "failed": 1, "complete": false}
+        stripes = self.stripe_count()
+        var s: Int = 0
+        while s < stripes:
+            let pd: Int = self.parity_device(s)
+            var data_blocks: Array = []
+            var data_ok: Bool = true
+            var dev: Int = 0
+            while dev < self.device_count:
+                if dev != pd:
+                    let blk: Bytes = fileio.read_at(self.paths[dev], s * self.block_size, self.block_size)
+                    if bytes_len(blk) != self.block_size:
+                        data_ok = false
+                    else:
+                        push(data_blocks, blk)
+                dev = dev + 1
+            if not data_ok or len(data_blocks) != self.data_width:
+                failed = failed + 1
+            else:
+                let p: Bytes = parity_bytes(data_blocks)
+                if fileio.write_at(self.paths[pd], s * self.block_size, p) >= 0:
+                    rewritten = rewritten + 1
+                else:
+                    failed = failed + 1
+            s = s + 1
+        return {
+            "stripes": stripes,
+            "rewritten": rewritten,
+            "failed": failed,
+            "complete": failed == 0
+        }
+
+    ## add_device — Grow the array by one device and re-stripe the data in place.
+    ##
+    ## The new device must already exist with the size the caller wants; the
+    ## memory of the array is its member files, so there is nowhere to create a
+    ## device from. Capacity after growth is set by the smallest member, exactly
+    ## as it is for mdadm.
+    proc add_device(self, new_path: String) -> Dict:
+        if not self.usable():
+            return {"ok": false, "moved": 0, "capacity_blocks": 0,
+                    "truncated_blocks": 0, "zeroed_blocks": 0,
+                    "error": "array needs at least 3 devices"}
+        var i: Int = 0
+        while i < len(self.paths):
+            if self.paths[i] == new_path:
+                return {"ok": false, "moved": 0, "capacity_blocks": 0,
+                        "truncated_blocks": 0, "zeroed_blocks": 0,
+                        "error": "device is already a member"}
+            i = i + 1
+        if self._whole_blocks(new_path) <= 0:
+            return {"ok": false, "moved": 0, "capacity_blocks": 0,
+                    "truncated_blocks": 0, "zeroed_blocks": 0,
+                    "error": "new device must exist and be non-empty"}
+        var new_paths: Array = []
+        i = 0
+        while i < len(self.paths):
+            push(new_paths, self.paths[i])
+            i = i + 1
+        push(new_paths, new_path)
+        return self._reshape_paths(new_paths, false)
+
+    ## remove_device — Drop one device and re-stripe the survivors in place.
+    ##
+    ## Capacity shrinks by one stripe's worth, so the data is only preserved if
+    ## the survivors are large enough to hold it. When they are not, the call
+    ## refuses unless `force` is true, in which case the blocks past the new
+    ## capacity are discarded and reported.
+    proc remove_device(self, device: Int, force: Bool = false) -> Dict:
+        if not self.usable():
+            return {"ok": false, "moved": 0, "capacity_blocks": 0,
+                    "truncated_blocks": 0, "zeroed_blocks": 0,
+                    "error": "array needs at least 3 devices"}
+        if device < 0 or device >= len(self.paths):
+            return {"ok": false, "moved": 0, "capacity_blocks": 0,
+                    "truncated_blocks": 0, "zeroed_blocks": 0,
+                    "error": "device index out of range"}
+        if len(self.paths) - 1 < 3:
+            return {"ok": false, "moved": 0, "capacity_blocks": 0,
+                    "truncated_blocks": 0, "zeroed_blocks": 0,
+                    "error": "RAID5 needs at least 3 devices after removal"}
+        var new_paths: Array = []
+        var i: Int = 0
+        while i < len(self.paths):
+            if i != device:
+                push(new_paths, self.paths[i])
+            i = i + 1
+        return self._reshape_paths(new_paths, force)
+
+    ## _reshape_paths — Re-stripe every logical block onto a new member set.
+    ##
+    ## This is the shared core of grow and shrink. It reads one old stripe at a
+    ## time into memory, then writes the blocks in the direction that can never
+    ## clobber a source stripe that has not been read yet:
+    ##
+    ##   growing  (new width > old) — logical offsets move down, so process
+    ##            ascending; a write only lands on an old stripe already read.
+    ##   shrinking (new width < old) — logical offsets move up, so process
+    ##            descending; a write only lands on an old stripe already read.
+    ##
+    ## Newly exposed capacity is filled with zeroes and zeroed parity, so reading
+    ## a fresh block returns zeroes rather than whatever the old layout had at
+    ## that offset.
+    ##
+    ## There is no on-disk reshape checkpoint: an I/O error or a crash partway
+    ## through leaves a mixture of both layouts. The old data is rewritten in
+    ## place, so the caller must keep a backup or be prepared to rebuild. This is
+    ## reported honestly by `ok` rather than hidden behind a "completed" message.
+    proc _reshape_paths(self, new_paths: Array, force: Bool) -> Dict:
+        var result = {"ok": false, "moved": 0, "capacity_blocks": 0,
+                      "truncated_blocks": 0, "zeroed_blocks": 0, "error": ""}
+        if not self.usable():
+            result["error"] = "array needs at least 3 devices"
+            return result
+        let bs: Int = self.block_size
+        let old_d: Int = self.device_count
+        let old_w: Int = self.data_width
+        let old_stripes: Int = self.stripe_count()
+        if old_stripes <= 0:
+            result["error"] = "cannot determine the old stripe count"
+            return result
+        if not self.healthy(old_stripes):
+            result["error"] = "every member must exist and be full size before reshape"
+            return result
+        let new_d: Int = len(new_paths)
+        if new_d < 3:
+            result["error"] = "RAID5 needs at least 3 devices after reshape"
+            return result
+        let new_w: Int = new_d - 1
+        var new_stripes: Int = -1
+        var ni: Int = 0
+        while ni < new_d:
+            let blocks: Int = self._whole_blocks(new_paths[ni])
+            if blocks <= 0:
+                result["error"] = "target device missing or empty: " + new_paths[ni]
+                return result
+            if new_stripes < 0 or blocks < new_stripes:
+                new_stripes = blocks
+            ni = ni + 1
+        ## Reject duplicate paths: two members naming one file would write the
+        ## same physical block from two different positions in a stripe.
+        ni = 0
+        while ni < new_d:
+            var nj: Int = ni + 1
+            while nj < new_d:
+                if new_paths[ni] == new_paths[nj]:
+                    result["error"] = "duplicate member path: " + new_paths[ni]
+                    return result
+                nj = nj + 1
+            ni = ni + 1
+        let cap: Int = new_stripes * new_w
+        let total: Int = old_stripes * old_w
+        var preserve: Int = total
+        if cap < total:
+            if not force:
+                result["capacity_blocks"] = cap
+                result["truncated_blocks"] = total - cap
+                result["error"] = "target holds " + str(cap) + " blocks, array has " + str(total) + "; pass force to truncate"
+                return result
+            preserve = cap
+            result["truncated_blocks"] = total - cap
+        result["capacity_blocks"] = cap
+
+        let zero: Bytes = bytes(bs)
+        var parity: Bytes = bytes(bs)
+        var have: Int = 0
+        var cur_sn: Int = -1
+        var cached_stripe: Int = -1
+        var cached: Array = []
+        var moved: Int = 0
+        var zeroed: Int = 0
+        var write_failed: Bool = false
+
+        if new_w >= old_w:
+            ## Growing (or same width): ascending protects the unread source.
+            var L: Int = 0
+            while L < preserve and not write_failed:
+                let so: Int = int(L / old_w)
+                if so != cached_stripe:
+                    cached = self.read_stripe(so, [])
+                    if len(cached) != old_w:
+                        write_failed = true
+                    cached_stripe = so
+                if not write_failed:
+                    let blk: Bytes = cached[L % old_w]
+                    let sn: Int = int(L / new_w)
+                    let jn: Int = L % new_w
+                    if sn != cur_sn:
+                        parity = bytes(bs)
+                        have = 0
+                        cur_sn = sn
+                    let tdev: Int = self._data_device(sn, jn, new_d)
+                    if tdev < 0 or fileio.write_at(new_paths[tdev], sn * bs, blk) != bs:
+                        write_failed = true
+                    else:
+                        parity = xor_bytes(parity, blk)
+                        have = have + 1
+                        moved = moved + 1
+                        if have == new_w:
+                            let pd: Int = self._parity_device_n(sn, new_d)
+                            if pd < 0 or fileio.write_at(new_paths[pd], sn * bs, parity) != bs:
+                                write_failed = true
+                L = L + 1
+            ## Fill the capacity the old array did not use.
+            L = preserve
+            while L < cap and not write_failed:
+                let sn: Int = int(L / new_w)
+                let jn: Int = L % new_w
+                if sn != cur_sn:
+                    parity = bytes(bs)
+                    have = 0
+                    cur_sn = sn
+                let tdev: Int = self._data_device(sn, jn, new_d)
+                if tdev < 0 or fileio.write_at(new_paths[tdev], sn * bs, zero) != bs:
+                    write_failed = true
+                else:
+                    parity = xor_bytes(parity, zero)
+                    have = have + 1
+                    zeroed = zeroed + 1
+                    if have == new_w:
+                        let pd: Int = self._parity_device_n(sn, new_d)
+                        if pd < 0 or fileio.write_at(new_paths[pd], sn * bs, parity) != bs:
+                            write_failed = true
+                L = L + 1
+        else:
+            ## Shrinking: descending protects the unread source.
+            var L: Int = preserve - 1
+            while L >= 0 and not write_failed:
+                let so: Int = int(L / old_w)
+                if so != cached_stripe:
+                    cached = self.read_stripe(so, [])
+                    if len(cached) != old_w:
+                        write_failed = true
+                    cached_stripe = so
+                if not write_failed:
+                    let blk: Bytes = cached[L % old_w]
+                    let sn: Int = int(L / new_w)
+                    let jn: Int = L % new_w
+                    if sn != cur_sn:
+                        if cur_sn >= 0 and have > 0:
+                            let old_pd: Int = self._parity_device_n(cur_sn, new_d)
+                            if old_pd < 0 or fileio.write_at(new_paths[old_pd], cur_sn * bs, parity) != bs:
+                                write_failed = true
+                        parity = bytes(bs)
+                        have = 0
+                        cur_sn = sn
+                    let tdev: Int = self._data_device(sn, jn, new_d)
+                    if not write_failed:
+                        if tdev < 0 or fileio.write_at(new_paths[tdev], sn * bs, blk) != bs:
+                            write_failed = true
+                        else:
+                            parity = xor_bytes(parity, blk)
+                            have = have + 1
+                            moved = moved + 1
+                            if jn == 0:
+                                let pd: Int = self._parity_device_n(sn, new_d)
+                                if pd < 0 or fileio.write_at(new_paths[pd], sn * bs, parity) != bs:
+                                    write_failed = true
+                                cur_sn = -1
+                                have = 0
+                L = L - 1
+            if cur_sn >= 0 and have > 0 and not write_failed:
+                let pd: Int = self._parity_device_n(cur_sn, new_d)
+                if pd < 0 or fileio.write_at(new_paths[pd], cur_sn * bs, parity) != bs:
+                    write_failed = true
+            ## Zero the slots above `preserve` in the highest used stripe. Its
+            ## parity was already written from the migrated data, and zeroes do
+            ## not change it.
+            if not write_failed and preserve > 0:
+                let partial: Int = preserve % new_w
+                if partial != 0:
+                    let sn: Int = int((preserve - 1) / new_w)
+                    var jn: Int = partial
+                    while jn < new_w and not write_failed:
+                        let tdev: Int = self._data_device(sn, jn, new_d)
+                        if tdev < 0 or fileio.write_at(new_paths[tdev], sn * bs, zero) != bs:
+                            write_failed = true
+                        else:
+                            zeroed = zeroed + 1
+                        jn = jn + 1
+            ## Every stripe entirely past `preserve` is fresh capacity: zero its
+            ## data and its parity.
+            if not write_failed:
+                var sn: Int = int(preserve / new_w)
+                if preserve % new_w != 0:
+                    sn = sn + 1
+                while sn * new_w < cap and not write_failed:
+                    var jn: Int = 0
+                    while jn < new_w and not write_failed:
+                        let tdev: Int = self._data_device(sn, jn, new_d)
+                        if tdev < 0 or fileio.write_at(new_paths[tdev], sn * bs, zero) != bs:
+                            write_failed = true
+                        else:
+                            zeroed = zeroed + 1
+                        jn = jn + 1
+                    let pd: Int = self._parity_device_n(sn, new_d)
+                    if not write_failed:
+                        if pd < 0 or fileio.write_at(new_paths[pd], sn * bs, zero) != bs:
+                            write_failed = true
+                    sn = sn + 1
+
+        result["moved"] = moved
+        result["zeroed_blocks"] = zeroed
+        if write_failed:
+            result["error"] = "I/O failure during reshape; the array now holds a mixture of layouts"
+            return result
+        self.paths = new_paths
+        self.device_count = new_d
+        self.data_width = new_w
+        result["ok"] = true
+        return result
 
     ## get_info — Report the mapping this array would use.
     proc get_info(self) -> Dict:

@@ -39,7 +39,7 @@ Status markers used below:
 | ⚠️ | implemented, but not currently called by any I/O path |
 | ❌ | stubbed, simulated, or not implemented |
 
-**Tests: 53/53 files, 1805 assertions, all passing** under the bytecode VM
+**Tests: 53/53 files, 1849 assertions, all passing** under the bytecode VM
 (`./sagemake test`). A test file that asserts nothing is reported as a failure
 rather than passing silently. The C backend compiles all 33 modules, but the assertion
 suite is run on the bytecode VM only, so a native regression would not be caught
@@ -248,16 +248,24 @@ the module loop in `Known issues` lists the command.
 ### 🔗 Multi-Device
 - ✅ **RAID5 I/O** — `RaidEngine` computes striping geometry and parity placement
   for levels 0/1/5/6/10. `Raid5Array` puts real I/O behind level 5 only: write,
-  read, reconstruct, repair-on-read, whole-array scrub and whole-device rebuild,
-  over device paths or image files. Levels 0/1/6/10 remain mapping arithmetic with
-  no data path, and RAID5 has no write hole protection or bitmap resync.
-- ❌ **Online device management & balance** — add/remove/reshape/resync are not
-  implemented, and nothing drives a background scrub (calling `scrub()` manually
-  is the only way). `balance_cli.sage` says so: it reports stripe geometry computed
-  from a device count on the command line and states plainly that no device was
-  opened and no data moved. It used to print "Rebalancing across N devices..."
-  followed by "Balance completed successfully" — a progress line and a success
-  message for work that never ran.
+  read, reconstruct, repair-on-read, whole-array scrub, incremental
+  `scrub_range`, parity `resync`, and whole-device rebuild, over device paths or
+  image files. Levels 0/1/6/10 remain mapping arithmetic with no data path, and
+  RAID5 has no write hole protection or bitmap resync.
+- ✅ **Online device management & reshape** — `add_device()` grows the array by
+  one member and `remove_device()` shrinks it, re-striping every logical block in
+  place (ascending when the width grows, descending when it shrinks, so no write
+  can clobber an unread source stripe). Newly exposed capacity is zero-filled
+  with zero parity. Capacity is `min(member) * (devices - 1)` like mdadm, and a
+  shrink that would truncate data is refused unless `force` is passed.
+  `balance_cli.sage` opens the real members and performs info/scrub/resync/step/
+  add/remove instead of printing geometry for devices it never touched.
+
+  Honest limits: the array must be quiescent, reshape has no on-disk checkpoint
+  (an interruption leaves a mixture of layouts and is reported as a failure), a
+  degraded array must be rebuilt first, and no thread drives scrubs — the FUSE
+  loop has no idle hook, so `scrub_range()` is the slice-sized primitive a
+  driver would call.
 
 ---
 
@@ -289,7 +297,7 @@ SageFS integrates Python-like readable and C-like performant SageLang to deliver
     against this implementation
   - No lock-free hot paths, no io_uring
 
-- **Development**: 53 test files, 1805 assertions, 9 CLI tools
+- **Development**: 53 test files, 1849 assertions, 9 CLI tools
 
 The binary image format uses little-endian encoding with 4 KiB blocks and 512
 blocks per segment. The B+ tree is the exception: its node magic and its keys
@@ -397,7 +405,7 @@ What is missing is a working session setup.
 ### Run Tests
 
 ```bash
-# Full test suite — 53 files, 1805 assertions
+# Full test suite — 53 files, 1849 assertions
 ./sagemake test
 
 # A single file
@@ -971,7 +979,7 @@ entry points:
 | Command | What it does |
 | --- | --- |
 | `./sagemake build` | compiles the tools into `build/` |
-| `./sagemake test` | runs all 53 test files, 1805 assertions |
+| `./sagemake test` | runs all 53 test files, 1849 assertions |
 | `build/mkfs.sagefs <image> [--size MB] [--label NAME] [--block-size N] [--segment-size N] [--force]` | format an image |
 | `build/mkfs.sagefs --check <image>` | verify the magic number |
 | `sage --runtime bytecode -I src src/mount.sage <image> <mountpoint>` | mount via FUSE |
@@ -980,7 +988,7 @@ entry points:
 | `sage --runtime bytecode -I src src/tools/scrub_cli.sage <image>` | currently cannot detect any mismatch |
 | `sage --runtime bytecode -I src src/tools/snapshot_cli.sage <image> <cmd>` | mount-backed snapshot create/list/delete/diff |
 | `sage --runtime bytecode -I src src/tools/dedup_cli.sage <image>` | byte-scan reporting every block as unique |
-| `sage --runtime bytecode -I src src/tools/balance_cli.sage` | prints RAID geometry; does nothing |
+| `sage --runtime bytecode -I src src/tools/balance_cli.sage <cmd> ...` | open member files: info/scrub/resync/step/add/remove |
 
 `mkfs` is also documented as accepting `--compress` and `--checksum`. It does
 not parse them — they are silently discarded, and every volume is created with
