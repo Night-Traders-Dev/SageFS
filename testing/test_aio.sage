@@ -109,6 +109,74 @@ proc test_get_stats():
     check_bool("stats read_ahead", stats["read_ahead"], true)
     check_bool("stats write_back", stats["write_back"], true)
 
+proc test_per_cpu_shards():
+    let engine = aio.AsyncIOEngine(4, 8)
+    engine.submit_read(0, 4096, 0, 0)
+    engine.submit_read(4096, 4096, 0, 2)
+    engine.submit_write(8192, bytes("x"), 0, 2)
+    check_int("shard 0 holds one", engine.pending_count(0), 1)
+    check_int("shard 2 holds two", engine.pending_count(2), 2)
+    check_int("shard 1 empty", engine.pending_count(1), 0)
+    check_int("poll shard 0 only", engine.poll(0), 1)
+    check_int("shard 2 untouched", engine.pending_count(2), 2)
+    check_int("one completion on shard 0", len(engine.get_completions(0)), 1)
+    check_int("poll all remaining", engine.poll(), 2)
+    check_int("everything pending drained", engine.pending_count(), 0)
+
+proc test_round_robin_default_shard():
+    let engine = aio.AsyncIOEngine(4, 8)
+    var i = 0
+    while i < 4:
+        engine.submit_read(i, 512, 0)
+        i = i + 1
+    check_int("round robin shard 0", engine.pending_count(0), 1)
+    check_int("round robin shard 1", engine.pending_count(1), 1)
+    check_int("round robin shard 2", engine.pending_count(2), 1)
+    check_int("round robin shard 3", engine.pending_count(3), 1)
+
+proc test_backpressure_and_wrap():
+    let engine = aio.AsyncIOEngine(1, 2)
+    check_int("first accepted", engine.submit_read(0, 4096, 0, 0), 1)
+    check_int("second accepted", engine.submit_read(4096, 4096, 0, 0), 2)
+    check_int("third refused", engine.submit_read(8192, 4096, 0, 0), -1)
+    check_int("refused request not pending", engine.pending_count(0), 2)
+    check_int("one drop recorded", engine.get_stats()["dropped"], 1)
+    check_int("poll drains full ring", engine.poll(0), 2)
+    check_int("ring accepts after drain", engine.submit_read(0, 4096, 0, 0), 3)
+    check_int("wrapped submit accepted", engine.submit_read(4096, 4096, 0, 0), 4)
+    check_int("wrapped ring drained", engine.poll(0), 2)
+    check_int("no more drops", engine.get_stats()["dropped"], 1)
+
+proc test_priority_order_within_shard():
+    let engine = aio.AsyncIOEngine(1, 8)
+    engine.submit_read(0, 512, 2, 0)
+    engine.submit_read(0, 512, 1, 0)
+    engine.submit_read(0, 512, 0, 0)
+    check_int("all priorities queued", engine.pending_count(0), 3)
+    check_int("all three drained", engine.poll(0), 3)
+    let done = engine.get_completions(0)
+    check_int("high priority completes first", done[0].req_id, 3)
+    check_int("middle priority second", done[1].req_id, 2)
+    check_int("low priority last", done[2].req_id, 1)
+
+proc test_single_slot_reuse():
+    let engine = aio.AsyncIOEngine(1, 1)
+    check_int("single slot first", engine.submit_write(0, bytes("a"), 0, 0), 1)
+    check_int("single slot full", engine.submit_write(0, bytes("b"), 0, 0), -1)
+    check_int("single slot drained", engine.poll(0), 1)
+    check_int("single slot reused", engine.submit_write(0, bytes("c"), 0, 0), 2)
+    check_int("reused slot drained", engine.poll(0), 1)
+
+proc test_queue_stats():
+    let engine = aio.AsyncIOEngine(2, 4)
+    engine.submit_read(0, 100, 0, 0)
+    engine.poll()
+    let stats = engine.get_stats()
+    check_int("stats shards", stats["shards"], 2)
+    check_int("stats ring depth", stats["ring_depth"], 4)
+    check_int("stats completed", stats["completed"], 1)
+    check_int("stats dropped", stats["dropped"], 0)
+
 proc main():
     print("=== AIO Engine Tests ===")
     test_aio_init()
@@ -119,6 +187,12 @@ proc main():
     test_get_completions()
     test_multiple_requests()
     test_get_stats()
+    test_per_cpu_shards()
+    test_round_robin_default_shard()
+    test_backpressure_and_wrap()
+    test_priority_order_within_shard()
+    test_single_slot_reuse()
+    test_queue_stats()
     print("")
     print("Results: " + str(TESTS_PASSED) + "/" + str(TESTS_RUN) + " passed")
     if TESTS_PASSED == TESTS_RUN:

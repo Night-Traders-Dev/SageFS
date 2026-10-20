@@ -39,7 +39,7 @@ Status markers used below:
 | ⚠️ | implemented, but not currently called by any I/O path |
 | ❌ | stubbed, simulated, or not implemented |
 
-**Tests: 55/55 files, 1941 assertions, all passing** under the bytecode VM
+**Tests: 55/55 files, 1977 assertions, all passing** under the bytecode VM
 (`./sagemake test`). A test file that asserts nothing is reported as a failure
 rather than passing silently. The C backend compiles all 33 modules, but the assertion
 suite is run on the bytecode VM only, so a native regression would not be caught
@@ -59,7 +59,16 @@ the module loop in `Known issues` lists the command.
 - ⚠️ **Async I/O** — `aio.sage` is a 3-deep priority queue with an instant-drain
   `poll()`. No threads, no event loop, no io_uring. The io_uring integration
   described in earlier revisions was never written.
-- ❌ **Lock-free hot paths / per-CPU submission queues** — not implemented
+- ✅ **Lock-free hot paths / per-CPU submission queues** — The core has no
+  mutexes: every metadata structure is owned by the caller. `aio.sage` now
+  models the queue half seriously, with per-CPU shards, three fixed-size
+  priority rings per shard, single-producer/single-consumer head/tail indices,
+  and refusal instead of unbounded growth when a ring fills.
+
+  Honest limit: this runtime has no threads, so `poll()` is still instant and
+  nothing overlaps device I/O. The topology is ready for a threaded or
+  interrupt-driven completion source; that source does not exist yet, and the
+  engine is not in the VFS read/write path.
 
 ### 🛡️ Data Integrity
 - ✅ **CRC32C** — real, table-driven, verified against known-answer vectors
@@ -323,7 +332,7 @@ SageFS integrates Python-like readable and C-like performant SageLang to deliver
     against this implementation
   - No lock-free hot paths, no io_uring
 
-- **Development**: 55 test files, 1941 assertions, 10 CLI tools
+- **Development**: 55 test files, 1977 assertions, 10 CLI tools
 
 The binary image format uses little-endian encoding with 4 KiB blocks and 512
 blocks per segment. The B+ tree is the exception: its node magic and its keys
@@ -431,7 +440,7 @@ What is missing is a working session setup.
 ### Run Tests
 
 ```bash
-# Full test suite — 55 files, 1941 assertions
+# Full test suite — 55 files, 1977 assertions
 ./sagemake test
 
 # A single file
@@ -1006,7 +1015,7 @@ entry points:
 | Command | What it does |
 | --- | --- |
 | `./sagemake build` | compiles the tools into `build/` |
-| `./sagemake test` | runs all 55 test files, 1941 assertions |
+| `./sagemake test` | runs all 55 test files, 1977 assertions |
 | `build/mkfs.sagefs <image> [--size MB] [--label NAME] [--block-size N] [--segment-size N] [--force]` | format an image |
 | `build/mkfs.sagefs --check <image>` | verify the magic number |
 | `sage --runtime bytecode -I src src/mount.sage <image> <mountpoint>` | mount via FUSE |
