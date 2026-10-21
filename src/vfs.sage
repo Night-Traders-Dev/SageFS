@@ -80,6 +80,12 @@ class VFS:
               encrypt_layer: Any = nil, raid_eng: Any = nil,
               xattr_mgr: Any = nil):
         self.image_path = image_path
+        ## Persistent descriptor for the image file. Data blocks and checksum
+        ## entries fall outside the metadata window on any volume whose region
+        ## does not fit in image_buf, and open/seek/read/write/close per block
+        ## dominated those accesses. -1 means "not opened yet"; block devices
+        ## keep using the per-call helpers.
+        self.image_fd = -1
         self.mounted = false
         self.sb = nil
         ## Lazily built; nil means the volume has no checksum region.
@@ -180,10 +186,38 @@ class VFS:
     proc _window_holds(self, offset: Int, length: Int) -> Bool:
         return offset >= 0 and length >= 0 and offset + length <= bytes_len(self.image_buf)
 
+    ## _image_file_fd — Descriptor used for ranged image I/O, or -1.
+    proc _image_file_fd(self) -> Int:
+        if self.image_fd >= 0:
+            return self.image_fd
+        if imgio._is_block_device(self.image_path):
+            return -1
+        self.image_fd = fileio.open_rdw(self.image_path)
+        return self.image_fd
+
+    ## _read_file_at — Ranged read from the image, reusing the open descriptor.
+    proc _read_file_at(self, offset: Int, size: Int) -> Bytes:
+        let fd: Int = self._image_file_fd()
+        if fd >= 0:
+            return fileio.read_at_fd(fd, offset, size)
+        return fileio.read_at(self.image_path, offset, size)
+
+    ## _write_file_at — Ranged write to the image, reusing the open descriptor.
+    proc _write_file_at(self, offset: Int, data: Bytes) -> Int:
+        let fd: Int = self._image_file_fd()
+        if fd >= 0:
+            return fileio.write_at_fd(fd, offset, data)
+        return fileio.write_at(self.image_path, offset, data)
+
+    proc _close_image_fd(self):
+        if self.image_fd >= 0:
+            fileio.close(self.image_fd)
+            self.image_fd = -1
+
     ## _read_block_from_file — One block off disk, for a block the window lacks.
     proc _read_block_from_file(self, blk_addr: Int) -> Bytes:
         let bs = self._init_block_size()
-        let got = fileio.read_at(self.image_path, blk_addr * bs, bs)
+        let got = self._read_file_at(blk_addr * bs, bs)
         if bytes_len(got) == bs:
             return got
         return bytes(bs)
@@ -195,7 +229,7 @@ class VFS:
         if n > bs:
             n = bs
         if n > 0:
-            fileio.write_at(self.image_path, blk_addr * bs, bytes_slice(data, 0, n))
+            self._write_file_at(blk_addr * bs, bytes_slice(data, 0, n))
 
     ## _is_shared — Whether a logical block's content is held by more than one file.
     proc _is_shared(self, blk_addr: Int) -> Bool:
@@ -363,7 +397,12 @@ class VFS:
                     bytes_copy_range(merged, off_in_block, data, 0, n)
                     piece = merged
                 self._write_block_to_file(blk_addr, piece)
-            self._record_csum(blk_addr)
+            ## A full block is already assembled in `piece`; hashing it here
+            ## avoids reading the block back from the image just to checksum it.
+            if bytes_len(piece) == bs and off_in_block == 0:
+                self._record_csum(blk_addr, piece)
+            else:
+                self._record_csum(blk_addr)
             if was_cached:
                 ## This path bypassed image_buf, which may still hold the old
                 ## block, so take the refreshed copy from the file itself.
@@ -406,11 +445,12 @@ class VFS:
                                                  self._init_block_size(),
                                                  self.sb.csum_start_blk,
                                                  self.sb.csum_block_count,
-                                                 self.image_path)
+                                                 self.image_path,
+                                                 self._image_file_fd())
         return self.csum_region_cache
 
     ## _record_csum — Store the checksum of one block. Silent no-op without a region.
-    proc _record_csum(self, blk_addr: Int):
+    proc _record_csum(self, blk_addr: Int, block_data: Bytes = bytes()):
         let r = self._csum_region()
         if r == nil:
             return
@@ -419,7 +459,7 @@ class VFS:
         ## it was stored, and every scrub would flag the region as corrupt.
         if blk_addr >= self.sb.csum_start_blk:
             return
-        r.record(blk_addr, self.sb.checksum_algo)
+        r.record(blk_addr, self.sb.checksum_algo, block_data)
 
     proc _alloc_block_addr(self, temperature: String) -> Dict:
         var result = self.allocator.allocate_data_block(temperature)
@@ -1506,6 +1546,10 @@ class VFS:
         while i < bytes_len(sb_bytes) and i < bs:
             bytes_set(self.image_buf, mirror_off + i, bytes_get(sb_bytes, i))
             i = i + 1
+        ## Region entries live outside the metadata window and are cached in
+        ## memory; unmount is where that cache reaches the image.
+        if self.csum_region_cache != nil:
+            self.csum_region_cache.flush()
         self.mounted = false
         self.fds = []
         self.next_fd = 0
@@ -1513,9 +1557,10 @@ class VFS:
         ## window would delete every data block past the metadata region on every
         ## unmount. write_at() leaves the file length alone.
         if not imgio._is_block_device(self.image_path):
-            fileio.write_at(self.image_path, 0, self.image_buf)
+            self._write_file_at(0, self.image_buf)
         else:
             imgio.write_image(self.image_path, self.image_buf)
+        self._close_image_fd()
         return true
 
     proc _bytes_to_hex(self, buf: Bytes) -> String:

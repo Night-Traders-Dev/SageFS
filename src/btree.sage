@@ -60,15 +60,11 @@ proc put_be32(buf: Bytes, off: Int, val: Int):
     bytes_set(buf, off + 3, val & 0xFF)
 
 proc put_key(buf: Bytes, off: Int, key):
-    var i = 0
-    while i < 8:
-        bytes_set(buf, off + i, (key.object_id >> (56 - i * 8)) & 0xFF)
-        i = i + 1
-    bytes_set(buf, off + 8, key.type & 0xFF)
-    i = 0
-    while i < 7:
-        bytes_set(buf, off + 9 + i, (key.offset >> (48 - i * 8)) & 0xFF)
-        i = i + 1
+    ## One native copy of the key's cached encoding. Writing its 16 bytes with
+    ## bytes_set() cost about 15 interpreted calls per key, and a node rewrite
+    ## touches every key: a 42-item leaf spent roughly a millisecond per
+    ## serialize() just re-encoding keys that had not changed.
+    bytes_copy_range(buf, off, key.serialize(), 0, 16)
 
 proc read_le32(buf: Bytes, off: Int) -> Int:
     let b0 = bytes_get(buf, off)
@@ -105,6 +101,8 @@ class BTreeKey:
         self.object_id = object_id
         self.type = type
         self.offset = offset
+        ## Filled on first use; keys are immutable after construction.
+        self.encoded = bytes()
 
     proc compare(self, other) -> Int:
         if self.object_id < other.object_id:
@@ -125,12 +123,19 @@ class BTreeKey:
         return 0
 
     proc serialize(self) -> Bytes:
-        let b = bytes()
-        for i in range(8):
-            bytes_push(b, (self.object_id >> (56 - i * 8)) & 0xFF)
-        bytes_push(b, self.type & 0xFF)
-        for i in range(7):
-            bytes_push(b, (self.offset >> (48 - i * 8)) & 0xFF)
+        if bytes_len(self.encoded) > 0:
+            return self.encoded
+        let b = bytes(16)
+        var i = 0
+        while i < 8:
+            bytes_set(b, i, (self.object_id >> (56 - i * 8)) & 0xFF)
+            i = i + 1
+        bytes_set(b, 8, self.type & 0xFF)
+        i = 0
+        while i < 7:
+            bytes_set(b, 9 + i, (self.offset >> (48 - i * 8)) & 0xFF)
+            i = i + 1
+        self.encoded = b
         return b
 
     proc to_string(self) -> String:
@@ -173,6 +178,11 @@ class BTreeNode:
         ## whose root block is unreadable has to fall back to the legacy area,
         ## and one that is merely empty must not.
         self.valid = false
+        ## Fingerprint of the block these fields were parsed from. The parsed
+        ## node cache checks it before returning an entry, so a block written
+        ## behind the engine's back -- journal replay, a test zeroing the root,
+        ## fsck repair -- is re-parsed rather than served stale.
+        self.source_hash = ""
 
     proc serialize(self) -> Bytes:
         ## Start from a zeroed block and write fields in place. The previous
@@ -281,8 +291,7 @@ class BTreeNode:
             let old_off = item.data_offset
             let old_sz = item.data_size
             item.data_offset = bytes_len(new_data)
-            for j in range(old_sz):
-                bytes_push(new_data, bytes_get(self.data_area, old_off + j))
+            bytes_extend(new_data, bytes_slice(self.data_area, old_off, old_off + old_sz))
         self.data_area = new_data
 
     ## Append other.items[index] to this node, carrying its bytes across from
@@ -300,8 +309,8 @@ class BTreeNode:
             return
         let src = other.items[index]
         let rebased = bytes_len(self.data_area)
-        for j in range(src.data_size):
-            bytes_push(self.data_area, bytes_get(other.data_area, src.data_offset + j))
+        bytes_extend(self.data_area,
+                     bytes_slice(other.data_area, src.data_offset, src.data_offset + src.data_size))
         push(self.items, BTreeItem(src.key, rebased, src.data_size))
         self.num_items = self.num_items + 1
 
@@ -333,8 +342,7 @@ class BTreeNode:
             let item = self.items[idx]
             item.data_offset = bytes_len(self.data_area)
             item.data_size = bytes_len(data)
-            for i in range(bytes_len(data)):
-                bytes_push(self.data_area, bytes_get(data, i))
+            bytes_extend(self.data_area, data)
             ## Replacing a value appends the new bytes and repoints the item, but
             ## leaves the old ones in data_area. Nothing reclaimed them:
             ## compact_data_area() was only ever called from delete(), so a key
@@ -358,8 +366,7 @@ class BTreeNode:
         let data_offset = bytes_len(self.data_area)
         let data_size = bytes_len(data)
 
-        for i in range(data_size):
-            bytes_push(self.data_area, bytes_get(data, i))
+        bytes_extend(self.data_area, data)
 
         let new_item = BTreeItem(key, data_offset, data_size)
         push(self.items, new_item)
@@ -456,11 +463,10 @@ class BTreeNode:
                 let old_off = item.data_offset
                 let old_sz = item.data_size
                 item.data_offset = bytes_len(new_data)
-                for j in range(old_sz):
-                    bytes_push(new_data, bytes_get(self.data_area, old_off + j))
+                bytes_extend(new_data, bytes_slice(self.data_area, old_off, old_off + old_sz))
             new_node.data_area = new_data
         else:
-            median_key = self.pointers[mid_idx].key
+            median_key = self.pointers[mid].key
             var i = mid
             while i < self.num_items:
                 push(new_node.pointers, self.pointers[i])
@@ -480,8 +486,7 @@ class BTreeNode:
                 let old_off = item.data_offset
                 let old_sz = item.data_size
                 item.data_offset = bytes_len(left_data)
-                for j in range(old_sz):
-                    bytes_push(left_data, bytes_get(self.data_area, old_off + j))
+                bytes_extend(left_data, bytes_slice(self.data_area, old_off, old_off + old_sz))
             self.data_area = left_data
 
         return SplitResult(new_node, median_key)
@@ -494,12 +499,33 @@ class BTreeEngine:
         ## Root block that was recorded but did not hold a node, kept so the
         ## damage is visible after the tree has rebuilt itself over it.
         self.damaged_root_block = 0
+        ## Parsed nodes, keyed by block address. Every search used to read the
+        ## block -- cheap once VFS caches it -- and then deserialize it again:
+        ## decoding 40-80 keys and their records in the interpreter cost about
+        ## 1.4 ms per leaf, which dominated extent insertion. Nodes are only
+        ## mutated by this engine and write_node() refreshes the entry, so the
+        ## cached object is the same state the next read would parse.
+        self.node_cache = {}
+
+    proc _cache_node(self, node):
+        let key: String = str(node.block_addr)
+        if not dict_has(self.node_cache, key):
+            if len(dict_keys(self.node_cache)) >= 512:
+                dict_delete(self.node_cache, dict_keys(self.node_cache)[0])
+        self.node_cache[key] = node
 
     proc read_node(self, block_addr: Int):
+        let key: String = str(block_addr)
         let data = self.allocator.read_block(block_addr)
+        if dict_has(self.node_cache, key):
+            let cached = self.node_cache[key]
+            if cached.source_hash == hash(data):
+                return cached
         let node = BTreeNode()
         node.block_addr = block_addr
         node.deserialize(data)
+        node.source_hash = hash(data)
+        self._cache_node(node)
         return node
 
     proc root_is_readable(self) -> Bool:
@@ -519,6 +545,14 @@ class BTreeEngine:
     proc write_node(self, node):
         let data = node.serialize()
         self.allocator.write_block(node.block_addr, data)
+        ## A node built in memory never ran deserialize(), so its valid flag is
+        ## still the constructor's false. The old guard re-read every root from
+        ## disk and got a valid node back; once reads are cached, an unmarked
+        ## fresh root looked damaged and insert rebuilt the tree on the next
+        ## write.
+        node.valid = true
+        node.source_hash = hash(data)
+        self._cache_node(node)
 
     proc needs_split(self, node) -> Bool:
         ## Whether a node has outgrown what a single block can hold.
@@ -573,8 +607,7 @@ class BTreeEngine:
         for ptr in node.pointers:
             push(new_node.pointers, BTreePointer(ptr.key, ptr.block_addr, ptr.generation))
 
-        for i in range(bytes_len(node.data_area)):
-            bytes_push(new_node.data_area, bytes_get(node.data_area, i))
+        new_node.data_area = bytes_slice(node.data_area, 0, bytes_len(node.data_area))
 
         return new_node
 
@@ -607,10 +640,9 @@ class BTreeEngine:
         let idx = curr_node.search(key)
         if idx < curr_node.num_items and curr_node.items[idx].key.compare(key) == 0:
             let item = curr_node.items[idx]
-            let val = bytes()
-            for i in range(item.data_size):
-                bytes_push(val, bytes_get(curr_node.data_area, item.data_offset + i))
-            return val
+            return bytes_slice(curr_node.data_area,
+                               item.data_offset,
+                               item.data_offset + item.data_size)
 
         return bytes()
 
@@ -665,9 +697,9 @@ class BTreeEngine:
             var i: Int = 0
             while i < leaf.num_items:
                 let item = leaf.items[i]
-                let val = bytes()
-                for j in range(item.data_size):
-                    bytes_push(val, bytes_get(leaf.data_area, item.data_offset + j))
+                let val = bytes_slice(leaf.data_area,
+                                      item.data_offset,
+                                      item.data_offset + item.data_size)
                 push(out, {"key": item.key, "data": val})
                 i = i + 1
             li = li + 1
@@ -687,7 +719,13 @@ class BTreeEngine:
         return n
 
     proc insert(self, key, data: Bytes):
-        if self.root_block == 0 or not self.root_is_readable():
+        ## Read the root once. The old guard called root_is_readable(), which
+        ## read and deserialized the same block that the walk below immediately
+        ## reads again -- doubling the root cost of every insert.
+        var root_node = nil
+        if self.root_block != 0:
+            root_node = self.read_node(self.root_block)
+        if self.root_block == 0 or not root_node.valid:
             ## A recorded root that does not hold a node is a dead index, and it
             ## has to be treated as an empty tree rather than indexed into.
             ## search() and scan() already read such a root as empty -- a zeroed
@@ -712,7 +750,7 @@ class BTreeEngine:
 
         var path = []
         let old_root_addr: Int = self.root_block
-        var current = self.cow_node(self.read_node(self.root_block))
+        var current = self.cow_node(root_node)
         self.root_block = current.block_addr
         var pending_write: Bool = current.block_addr != old_root_addr
 

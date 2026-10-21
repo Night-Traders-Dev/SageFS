@@ -256,3 +256,30 @@ proc read_at(path: String, offset: Int, size: Int) -> Bytes:
     if got < size:
         return slice_bytes(buf, 0, got)
     return buf
+
+## read_at_fd — Ranged read on an already-open descriptor.
+##
+## Data blocks and checksum entries are read and written constantly, and
+## read_at()/write_at() open, seek, transfer and close on every call. Keeping one
+## descriptor for the mount removes three syscalls per block on images whose
+## data lives outside the in-memory metadata window.
+proc read_at_fd(fd: Int, offset: Int, size: Int) -> Bytes:
+    if fd < 0 or size <= 0:
+        return bytes()
+    if seek(fd, offset) < 0:
+        return bytes()
+    var buf: Bytes = bytes(size)
+    let got: Int = read(fd, buf)
+    if got <= 0:
+        return bytes()
+    if got < size:
+        return slice_bytes(buf, 0, got)
+    return buf
+
+## write_at_fd — Ranged write on an already-open descriptor.
+proc write_at_fd(fd: Int, offset: Int, buf: Bytes) -> Int:
+    if fd < 0 or bytes_len(buf) <= 0:
+        return -1
+    if seek(fd, offset) < 0:
+        return -1
+    return write(fd, buf)

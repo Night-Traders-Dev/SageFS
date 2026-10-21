@@ -117,10 +117,6 @@ proc parse_args(args: Array) -> Dict:
         i = i + 1
     return opts
 
-## io.readbytes() refuses a whole-file read past this and returns nil with no
-## error, so a larger image silently mounts as empty.
-let WHOLE_FILE_READ_CEILING: Int = 104857600
-
 proc format_device(dev: String, opts: Dict) -> Bool:
     let block_size = opts["block_size"]
     let segment_size = opts["segment_size"]
@@ -201,16 +197,6 @@ proc format_device(dev: String, opts: Dict) -> Bool:
     let readme_hex: String = imgio.bytes_to_hex(bytes(readme))
     imgio.write_inode_entry_at(buf, inode_area_offset, 2, S_IFREG | 0x1A4, len(readme), "README.txt", readme_hex)
 
-    ## Sized to the reserved metadata area, not to total_blocks * block_size.
-    ##
-    ## A full-volume image is not currently mountable: the whole image is read
-    ## into memory at mount, and a read larger than the allocation ceiling comes
-    ## back as a zero-length buffer with no error, so a 256 MiB image silently
-    ## fails to open. Truncating the file up to the full volume size would make
-    ## mkfs report success and produce an image that cannot be mounted, which is
-    ## worse than an image that matches what the format can actually support.
-    ## Until reads are ranged rather than whole-file, --size governs the
-    ## superblock's block count and the image follows the metadata.
     ## image_size is the *volume* size requested, not the length of the metadata
     ## buffer. Deriving it from bytes_len(buf) -- which is only the superblock
     ## plus the inode area, about 64 KiB -- left the superblock claiming 256 MiB
@@ -218,6 +204,11 @@ proc format_device(dev: String, opts: Dict) -> Bool:
     ## exist. The volume was unusable and nothing complained: a scrub that
     ## compares the file against its own superblock is the first thing to
     ## notice, and it fails immediately.
+    ##
+    ## The metadata is written first and the file is then extended with
+    ## truncate(), which costs no memory and keeps the image sparse. Mount reads
+    ## only the metadata as a bounded range, so volumes larger than the
+    ## io.readbytes() ceiling are supported.
     let min_image_size = sb.inode_entry_start_blk * sb.block_size + sb.inode_entry_byte_size
     if size_bytes > min_image_size:
         sb.image_size = size_bytes
@@ -246,22 +237,6 @@ proc format_device(dev: String, opts: Dict) -> Bool:
         if not imgio.truncate_to(dev, sb.image_size):
             print "error: could not size " + dev + " to " + str(sb.image_size) + " bytes"
             return false
-
-    ## Report the whole-file read ceiling rather than leaving it to be found at
-    ## mount time. imgio.read_image() goes through io.readbytes(), which returns
-    ## nil past 100 MiB with no error, so a volume above that opens as an empty
-    ## one and the mount reports a corrupt superblock. Producing it is still the
-    ## right thing to do -- --size asked for it and the layout supports it -- but
-    ## the operator should hear about it from mkfs.
-    if sb.image_size > WHOLE_FILE_READ_CEILING:
-        let got: String = str(sb.image_size)
-        let cap: String = str(WHOLE_FILE_READ_CEILING)
-        print ""
-        print "warning: this volume is " + got + " bytes, above the " + cap + " byte limit"
-        print "         of the whole-file read path. Mount currently loads the entire image"
-        print "         into memory, so mount will refuse it until ranged reads replace the"
-        print "         whole-file path."
-        print ""
 
     print "  label        : " + sb.label
     print "  uuid         : " + sb.uuid

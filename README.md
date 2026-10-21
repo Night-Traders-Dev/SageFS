@@ -330,13 +330,22 @@ SageFS integrates Python-like readable and C-like performant SageLang to deliver
 - **Performance**:
   - `benchmark/bench_all.sage` runs sequential and random 4 KiB I/O plus
     metadata operations (`sage-c --runtime bytecode -I . ../benchmark/bench_all.sage [seq_mb] [rand_ops] [meta_ops]`)
-  - Current interpreted-runtime baseline on a 64 MiB image: ~0.14 MB/s
-    sequential write, ~1.0 MB/s sequential read, ~420 metadata ops/s. These
-    numbers measure the SageVM path with the whole image resident in memory,
-    not a kernel block device
+  - Current interpreted-runtime baseline: ~1.7 MB/s sequential write,
+    ~27 MB/s sequential read, ~430 metadata ops/s for the 8 MiB / 512-op
+    harness defaults. A 32 MiB run sustains ~1.6 MB/s write and ~21 MB/s
+    read. These numbers measure the SageVM path with only the metadata window
+    resident, not a kernel block device
+  - The B+ tree caches parsed nodes and validates them against a block
+    fingerprint, so traversals no longer deserialize every node; serialized
+    keys are cached after first use. Together these removed most of the
+    per-write metadata cost (sequential write improved roughly 8–12x over the
+    previous baseline)
   - Metadata and data checksums use a native CRC32C builtin when the running
-    SageLang provides one (falling back to the pure-Sage table loop), which
-    removed roughly 12 ms per 4 KiB append
+    SageLang provides one (falling back to the pure-Sage table loop)
+  - Volumes are not limited by the 100 MiB `io.readbytes()` ceiling: mount
+    reads only the metadata region and serves data blocks on demand. The test
+    suite mounts a sparse 5 GiB volume with a 64 KiB in-memory window and
+    accesses data past the old 2 GiB offset wrap
   - The targets listed above remain hardware/kernel goals; no lock-free hot
     paths, no io_uring
 

@@ -38,25 +38,30 @@ proc region_blocks_for(data_blocks: Int, block_size: Int) -> Int:
 class CsumRegion:
     ## Reads and writes the checksum region of one image.
     ##
-    ## `buf` is the whole image held in memory. SageFS already keeps the volume
-    ## in memory (that is the 100 MiB ceiling mount is blocked on), so writing an
-    ## entry is a store into the same buffer the block itself went into, and both
-    ## reach disk on the same flush. Keeping them in one buffer is what makes the
-    ## entry and the block it describes impossible to desynchronise.
-
-    ## `path` is the image the buffer came from. When set, offsets past the end of
-    ## `buf` are read from and written to that file instead of being refused. The
-    ## checksum region sits at the *end* of a volume, so once the image is no longer
-    ## held whole in memory it is always outside the window -- without this the
-    ## region silently reported every block as untracked, which is to say it reported
-    ## nothing while appearing to work.
+    ## `buf` is the in-memory metadata window, not the whole image. Entries that
+    ## fall inside it are stores into the same buffer the block itself went into;
+    ## entries past its end go to the image file.
+    ##
+    ## `path` is the image the buffer came from, and `fd` is an optional
+    ## already-open descriptor for it. The checksum region sits at the *end* of a
+    ## volume, so on any volume whose metadata window does not reach the end it is
+    ## always outside the window. File-backed entries are batched one region block
+    ## at a time and flushed by the VFS at unmount.
     proc init(self, buf: Bytes, block_size: Int, start_blk: Int, region_blocks: Int,
-              path: String = ""):
+              path: String = "", fd: Int = -1):
         self.path = path
+        self.fd = fd
         self.buf = buf
         self.block_size = block_size
         self.start_blk = start_blk
         self.region_blocks = region_blocks
+        ## One region block held in memory for region entries that live outside
+        ## `buf`. Sequential writes touch 1024 consecutive entries per region
+        ## block; without this every one of them was a separate seek+read or
+        ## seek+write on the image file.
+        self._cache_idx = -1
+        self._cache_data = bytes()
+        self._cache_dirty = false
 
     proc present(self) -> Bool:
         return self.start_blk > 0 and self.region_blocks > 0
@@ -93,6 +98,10 @@ class CsumRegion:
     proc _read_at(self, off: Int, length: Int) -> Bytes:
         if self._in_buf(off, length):
             return bytes_slice(self.buf, off, off + length)
+        if self.fd >= 0:
+            let got = fileio.read_at_fd(self.fd, off, length)
+            if bytes_len(got) == length:
+                return got
         if self.path != "":
             let got = fileio.read_at(self.path, off, length)
             if bytes_len(got) == length:
@@ -104,8 +113,34 @@ class CsumRegion:
         if self._in_buf(off, bytes_len(data)):
             bytes_copy_range(self.buf, off, data, 0, bytes_len(data))
             return
+        if self.fd >= 0:
+            fileio.write_at_fd(self.fd, off, data)
+            return
         if self.path != "":
             fileio.write_at(self.path, off, data)
+
+    ## flush — Write the cached region block back to the image, if dirty.
+    proc flush(self):
+        if not self._cache_dirty or self._cache_idx < 0:
+            return
+        let block_start: Int = self.start_byte() + self._cache_idx * self.block_size
+        self._write_at(block_start, self._cache_data)
+        self._cache_dirty = false
+
+    ## _load_region_block — Make the region block containing `off` the cached one.
+    proc _load_region_block(self, off: Int):
+        let rel: Int = off - self.start_byte()
+        let idx: Int = int(rel / self.block_size)
+        if idx == self._cache_idx:
+            return
+        self.flush()
+        let block_start: Int = self.start_byte() + idx * self.block_size
+        let got: Bytes = self._read_at(block_start, self.block_size)
+        if bytes_len(got) < self.block_size:
+            bytes_resize(got, self.block_size)
+        self._cache_data = got
+        self._cache_idx = idx
+        self._cache_dirty = false
 
     ## get — Expected checksum for a block, or CHECKSUM_NONE if untracked.
     proc get(self, block: Int) -> Int:
@@ -122,7 +157,9 @@ class CsumRegion:
             return read_le32_at(self.buf, off)
         if self.path == "" or not self._region_entry_fits(off):
             return CHECKSUM_NONE
-        return read_le32_at(self._read_at(off, CSUM_REGION_ENTRY), 0)
+        self._load_region_block(off)
+        let block_start: Int = self.start_byte() + self._cache_idx * self.block_size
+        return read_le32_at(self._cache_data, off - block_start)
 
     ## set — Record a block's checksum.
     proc set(self, block: Int, checksum: Int):
@@ -136,19 +173,27 @@ class CsumRegion:
             return
         if self.path == "" or not self._region_entry_fits(off):
             return
-        self._write_at(off, le32_bytes(checksum & 0xFFFFFFFF))
+        self._load_region_block(off)
+        let block_start: Int = self.start_byte() + self._cache_idx * self.block_size
+        write_le32_at(self._cache_data, off - block_start, checksum & 0xFFFFFFFF)
+        self._cache_dirty = true
 
     ## record — Compute and store the checksum of a block already written to buf.
-    proc record(self, block: Int, algo: Int):
+    ##
+    ## `block_data` lets a caller that just assembled the full block pass it in,
+    ## so a large image does not read the block back from disk only to hash it.
+    proc record(self, block: Int, algo: Int, block_data: Bytes = bytes()):
         if not self.present():
             return
         let bs: Int = self.block_size
         let off: Int = block * bs
         if off < 0:
             return
-        if not self._in_buf(off, bs) and self.path == "":
-            return
-        let block_bytes = self._read_at(off, bs)
+        var block_bytes: Bytes = block_data
+        if bytes_len(block_bytes) != bs:
+            if not self._in_buf(off, bs) and self.path == "":
+                return
+            block_bytes = self._read_at(off, bs)
         if bytes_len(block_bytes) < bs:
             return
         self.set(block, checksum_block(block_bytes, algo))
