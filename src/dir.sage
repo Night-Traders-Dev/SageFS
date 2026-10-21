@@ -114,11 +114,7 @@ class DirManager:
             off = off + 7
             if off + name_len > bytes_len(buf):
                 return false
-            var name_str: String = ""
-            var j: Int = 0
-            while j < name_len:
-                name_str = name_str + chr(bytes_get(buf, off + j))
-                j = j + 1
+            let name_str: String = bytes_to_string(bytes_slice(buf, off, off + name_len))
             self.add_entry(name_str, entry_ino, ftype)
             off = off + name_len
             i = i + 1

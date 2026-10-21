@@ -86,6 +86,11 @@ class VFS:
         ## dominated those accesses. -1 means "not opened yet"; block devices
         ## keep using the per-call helpers.
         self.image_fd = -1
+        ## Directory state is authoritative in memory and only its encoded form
+        ## reaches the inode at persistence points. Rebuilding the whole listing
+        ## (and hex-encoding it) on every create made directory updates O(n^2).
+        self.dir_cache = {}
+        self.dirty_dirs = {}
         self.mounted = false
         self.sb = nil
         ## Lazily built; nil means the volume has no checksum region.
@@ -1200,6 +1205,9 @@ class VFS:
             self._walk_link_counts(entry.ino, refs, subdirs, visited)
 
     proc _persist_all(self):
+        ## Directory payloads live in their inodes, so fold the deferred
+        ## listings into those inodes before the tree walk below reads them.
+        self._flush_dirty_dirs()
         ## Write dirty inode metadata into the inode B+ tree (format v1.5).
         ##
         ## This replaces the fixed-area writer, which packed every inode's
@@ -1564,15 +1572,16 @@ class VFS:
         return true
 
     proc _bytes_to_hex(self, buf: Bytes) -> String:
-        var hex: String = ""
-        var i: Int = 0
+        let n = bytes_len(buf)
+        let out = bytes(n * 2)
         let hex_chars: String = "0123456789abcdef"
-        while i < bytes_len(buf):
+        var i = 0
+        while i < n:
             let b: Int = bytes_get(buf, i)
-            hex = hex + hex_chars[(b >> 4) & 0xF]
-            hex = hex + hex_chars[b & 0xF]
+            bytes_set(out, i * 2, ord(hex_chars[(b >> 4) & 0xF]))
+            bytes_set(out, i * 2 + 1, ord(hex_chars[b & 0xF]))
             i = i + 1
-        return hex
+        return bytes_to_string(out)
 
     proc _hex_to_bytes(self, hex: String) -> Bytes:
         let result: Bytes = bytes()
@@ -1611,12 +1620,17 @@ class VFS:
     proc _get_dir(self, ino: Int) -> Any:
         if ino == ROOT_INO:
             return self.dir
+        let key: String = str(ino)
+        if dict_has(self.dir_cache, key):
+            return self.dir_cache[key]
         let inode_obj = self.inode.get_inode(ino)
         if inode_obj == nil:
             return nil
         if not inode_obj.is_dir():
             return nil
-        return self._decode_dir_data(inode_obj.ino)
+        let decoded = self._decode_dir_data(inode_obj.ino)
+        self.dir_cache[key] = decoded
+        return decoded
 
     proc _dir_has_room(self, parent_ino: Int, name: String) -> Bool:
         ## Whether one more entry of this size can still be recorded in a directory.
@@ -1652,6 +1666,25 @@ class VFS:
         return grown <= ((grown + bs - 1) / bs) * bs
 
     proc _save_dir(self, ino: Int, dir_mgr: Any):
+        ## Keep the live listing in memory and mark it for encoding at the next
+        ## persistence point (unmount, FUSE flush, or snapshot). The inode tree
+        ## is not written until then either, so encoding on every create only
+        ## produced work that the next create immediately redid.
+        let key: String = str(ino)
+        self.dir_cache[key] = dir_mgr
+        self.dirty_dirs[key] = true
+        self.inode.update_inode(ino)
+
+    proc _flush_dirty_dirs(self):
+        if len(dict_keys(self.dirty_dirs)) == 0:
+            return
+        let keys = dict_keys(self.dirty_dirs)
+        self.dirty_dirs = {}
+        for key in keys:
+            if dict_has(self.dir_cache, key):
+                self._write_dir(int(key), self.dir_cache[key])
+
+    proc _write_dir(self, ino: Int, dir_mgr: Any):
         let inode_obj = self.inode.get_inode(ino)
         if inode_obj == nil:
             return
@@ -1670,10 +1703,7 @@ class VFS:
             bytes_push(data_bytes, name_len & 0xFF)
             bytes_push(data_bytes, (name_len >> 8) & 0xFF)
             bytes_push(data_bytes, entry.file_type & 0xFF)
-            var j = 0
-            while j < name_len:
-                bytes_push(data_bytes, bytes_get(name_bytes, j))
-                j = j + 1
+            bytes_extend(data_bytes, name_bytes)
         let hex_data: String = self._bytes_to_hex(data_bytes)
         ## A directory that no longer fits inline must not be dropped in silence.
         ##
@@ -2101,7 +2131,13 @@ class VFS:
                 ## A dedup hit on a block this file did not have mapped yet (an
                 ## append or a hole) needs a new extent record, not a replacement.
                 var mapped_dedup_new = false
-                let existing = self.extent.lookup_extent(f.ino, target_off)
+                ## An offset at or past the current end cannot be covered by an
+                ## extent: extents end at the size that produced them. Skipping
+                ## the tree walk here removes one full B-tree traversal from
+                ## every append, which is the sequential-write case.
+                var existing = nil
+                if target_off < inode_obj.size:
+                    existing = self.extent.lookup_extent(f.ino, target_off)
                 if existing != nil:
                     ## Which block inside that extent does this offset land in?
                     let off_in_ext = target_off - existing.file_offset
