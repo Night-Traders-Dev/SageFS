@@ -71,6 +71,19 @@ class ExtentTree:
     proc _key(self, ino: Int, offset: Int) -> btree.BTreeKey:
         return btree.BTreeKey(ino, EXTENT_ITEM, offset)
 
+    ## Number of whole blocks a byte length covers, or -1 when it ends part-way
+    ## through a block. Physical adjacency only says anything about the next
+    ## block when the run fills every block it names. Comparing a byte length
+    ## straight against a block address (the old code did) never matched a
+    ## 4096-byte extent whose next block was actually adjacent, so sequential
+    ## writes never merged at all.
+    proc _full_block_span(self, length: Int) -> Int:
+        if self.block_size <= 0 or length <= 0:
+            return -1
+        if length % self.block_size != 0:
+            return -1
+        return int(length / self.block_size)
+
     ## Read item data from a leaf node's data_area.
     proc _read_data(self, leaf: btree.BTreeNode, item: btree.BTreeItem) -> Bytes:
         let val: Bytes = bytes(item.data_size)
@@ -249,83 +262,135 @@ class ExtentTree:
         if length > MAX_EXTENT_LEN:
             length = MAX_EXTENT_LEN
 
-        ## insert() replaces the value when the key already exists, so an exact
-        ## match only needs deleting when it is not the key we merge into below
-        ## (otherwise the merged run and the old record would both remain).
-        ## Detecting the exact match is a read-only tree walk; the old code
-        ## deleted unconditionally, which made the common append pay for a full
-        ## copy-on-write delete of a key that was not there.
-        let exact = self._search_ge(self._key(ino, file_offset))
-        if exact != nil:
-            let exact_item = exact.leaf.items[exact.idx]
-            if exact_item.key.object_id == ino and exact_item.key.type == EXTENT_ITEM and exact_item.key.offset == file_offset:
-                self.btree.delete(self._key(ino, file_offset))
-
         # Merging is what turns adjacent single-block extents back into a run, and
         # a run through a shared block points at whatever follows it in the
         # allocator. Callers that may share pass allow_merge=false and store the
-        # record as-is, one block at a time.
+        # record as-is, one block at a time. insert() replaces an existing value,
+        # so the non-merging path needs no separate exact-key delete.
         if not allow_merge:
             let plain = Extent(file_offset, block_addr, length)
             self.btree.insert(self._key(ino, file_offset), plain.serialize())
             return true
 
-        # Find and try left merge
-        var merge_left = false
-        ## Try the predecessor first. _search_ge() returns nil when the new
-        ## offset is past every stored extent -- the normal case for an append
-        ## -- and with that nil there was no candidate at all, so adjacent
-        ## extents never merged when written past the end of a file. The merge
-        ## tests that passed all inserted in the middle, where _search_ge() had a
-        ## successor to return. _search_le() finds the predecessor either way.
-        let prev_loc = self._search_le(self._key(ino, file_offset))
-        if prev_loc != nil:
-            let leaf = prev_loc["leaf"]
-            let idx = prev_loc["idx"]
-            if idx >= 0 and idx < leaf.num_items:
-                let prev_item = leaf.items[idx]
-                if prev_item.key.object_id == ino and prev_item.key.type == EXTENT_ITEM:
-                    let left_ext = extent_from_bytes(self._read_data(leaf, prev_item))
-                    if left_ext.end_offset() == file_offset and left_ext.block_addr + left_ext.length == block_addr:
-                        if left_ext.length + length <= MAX_EXTENT_LEN:
-                            ## Inserting at the left extent's key below replaces
-                            ## it with the merged run; deleting it here cost a
-                            ## second copy-on-write walk of the tree.
-                            file_offset = left_ext.file_offset
-                            block_addr = left_ext.block_addr
-                            length = left_ext.length + length
-                            merge_left = true
-            # Check item at found position for right merge
-            if not merge_left and idx < leaf.num_items:
-                let item = leaf.items[idx]
-                if item.key.object_id == ino and item.key.type == EXTENT_ITEM:
-                    let right_ext = extent_from_bytes(self._read_data(leaf, item))
-                    if right_ext.file_offset > file_offset:
-                        if file_offset + length == right_ext.file_offset and block_addr + length == right_ext.block_addr:
-                            if length + right_ext.length <= MAX_EXTENT_LEN:
-                                self.btree.delete(self._key(ino, right_ext.file_offset))
-                                length = length + right_ext.length
-
-        # Also try right merge if no left merge was found above
-        if not merge_left:
-            let right_ge = self._search_ge(self._key(ino, file_offset))
-            if right_ge != nil:
-                let leaf = right_ge.leaf
-                let idx = right_ge.idx
-                if idx < leaf.num_items:
-                    let item = leaf.items[idx]
-                    if item.key.object_id == ino and item.key.type == EXTENT_ITEM:
-                        let right_ext = extent_from_bytes(self._read_data(leaf, item))
-                        if right_ext.file_offset > file_offset:
-                            if file_offset + length == right_ext.file_offset and block_addr + length == right_ext.block_addr:
-                                if length + right_ext.length <= MAX_EXTENT_LEN:
-                                    self.btree.delete(self._key(ino, right_ext.file_offset))
-                                    length = length + right_ext.length
-
-        # Insert the (possibly merged) extent
         let new_key = self._key(ino, file_offset)
+        let nb = self._search_neighbors(new_key)
+        ## Copy the neighbour values before deleting anything. A node that is
+        ## already part of the current generation is mutated in place by delete,
+        ## so an index into its items is only valid until the first delete.
+        var left_ext = nil
+        var right_ext = nil
+        var exact_found = nb["exact"] != nil
+        if nb["prev"] != nil:
+            let p_leaf = nb["prev"]["leaf"]
+            let p_item = p_leaf.items[nb["prev"]["idx"]]
+            if p_item.key.object_id == ino and p_item.key.type == EXTENT_ITEM:
+                left_ext = extent_from_bytes(self._read_data(p_leaf, p_item))
+        if nb["next"] != nil:
+            let n_leaf = nb["next"]["leaf"]
+            let n_item = n_leaf.items[nb["next"]["idx"]]
+            if n_item.key.object_id == ino and n_item.key.type == EXTENT_ITEM:
+                right_ext = extent_from_bytes(self._read_data(n_leaf, n_item))
+
+        if left_ext != nil:
+            let left_blocks: Int = self._full_block_span(left_ext.length)
+            if left_blocks >= 0 and left_ext.end_offset() == file_offset and left_ext.block_addr + left_blocks == block_addr:
+                if left_ext.length + length <= MAX_EXTENT_LEN:
+                    file_offset = left_ext.file_offset
+                    block_addr = left_ext.block_addr
+                    length = left_ext.length + length
+
+        var merge_right = false
+        if right_ext != nil:
+            let run_blocks: Int = self._full_block_span(length)
+            if right_ext.file_offset > file_offset:
+                if run_blocks >= 0 and file_offset + length == right_ext.file_offset and block_addr + run_blocks == right_ext.block_addr:
+                    if length + right_ext.length <= MAX_EXTENT_LEN:
+                        merge_right = true
+
+        if exact_found:
+            self.btree.delete(new_key)
+        if merge_right:
+            self.btree.delete(self._key(ino, right_ext.file_offset))
+            length = length + right_ext.length
+
+        # Insert at the left extent's key when merged, which replaces its old
+        # record, otherwise at the original offset.
+        let final_key = self._key(ino, file_offset)
         let new_ext = Extent(file_offset, block_addr, length)
-        self.btree.insert(new_key, new_ext.serialize())
+        self.btree.insert(final_key, new_ext.serialize())
+
+    ## Find the item immediately before and after `key` in one tree descent.
+    ##
+    ## insert_extent() used to answer this with up to three separate searches:
+    ## one for an exact-key match, one for the predecessor, and one for the
+    ## successor. Each descent re-reads the root and every internal node. The
+    ## three questions are all about one position in the key order, so one walk
+    ## can answer them.
+    ##
+    ## `_adjacent_leaf()` walks back up the recorded path and descends to the
+    ## first non-empty leaf on that side. That matters once the tree has more
+    ## than one level: the old predecessor helper treated a sibling internal
+    ## node as if it were a leaf.
+    proc _adjacent_leaf(self, path, step: Int):
+        var level: Int = len(path) - 1
+        while level >= 0:
+            let parent = path[level][0]
+            let child_idx = path[level][1]
+            var sib: Int = child_idx + step
+            while sib >= 0 and sib < parent.num_items:
+                var node = self.btree.read_node(parent.pointers[sib].block_addr)
+                while not node.is_leaf:
+                    if len(node.pointers) == 0:
+                        break
+                    var pick: Int = 0
+                    if step < 0:
+                        pick = len(node.pointers) - 1
+                    node = self.btree.read_node(node.pointers[pick].block_addr)
+                if node.is_leaf and node.num_items > 0:
+                    return node
+                sib = sib + step
+            level = level - 1
+        return nil
+
+    proc _search_neighbors(self, key) -> Dict:
+        var result = {"prev": nil, "exact": nil, "next": nil}
+        if self.btree.root_block == 0:
+            return result
+
+        var path = []
+        var node = self.btree.read_node(self.btree.root_block)
+        while not node.is_leaf:
+            if len(node.pointers) == 0:
+                return result
+            var idx = node.search(key)
+            if idx >= node.num_items:
+                idx = node.num_items - 1
+            elif idx > 0 and node.pointers[idx].key.compare(key) > 0:
+                idx = idx - 1
+            if idx < 0 or idx >= len(node.pointers):
+                return result
+            push(path, [node, idx])
+            node = self.btree.read_node(node.pointers[idx].block_addr)
+
+        let pos = node.search(key)
+        if pos > 0:
+            result["prev"] = {"leaf": node, "idx": pos - 1}
+        else:
+            let left = self._adjacent_leaf(path, -1)
+            if left != nil:
+                result["prev"] = {"leaf": left, "idx": left.num_items - 1}
+
+        var next_idx: Int = pos
+        if pos < node.num_items and node.items[pos].key.compare(key) == 0:
+            result["exact"] = {"leaf": node, "idx": pos}
+            next_idx = pos + 1
+        if next_idx < node.num_items:
+            result["next"] = {"leaf": node, "idx": next_idx}
+        else:
+            let right = self._adjacent_leaf(path, 1)
+            if right != nil:
+                result["next"] = {"leaf": right, "idx": 0}
+        return result
 
     ## Look up the extent containing the given logical file offset.
     ## Returns the Extent, or nil if no extent maps to the offset.

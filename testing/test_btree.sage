@@ -440,6 +440,35 @@ proc test_split_on_serialized_size():
         k = k + 1
     check_int("no key is lost after replacing every value", missing, 0)
 
+proc test_replacement_garbage_before_insert():
+    print("")
+    print("Replacement garbage cannot truncate a node:")
+    let alloc = MockAllocator()
+    let tree = BTreeEngine(alloc, 0, 1)
+    let payload = make_blob(24)
+    var i = 1
+    while i <= 70:
+        tree.insert(make_key(i), payload)
+        i = i + 1
+    i = 1
+    while i <= 70:
+        tree.insert(make_key(i), payload)
+        i = i + 1
+    tree.insert(make_key(71), payload)
+
+    let remounted = BTreeEngine(alloc, tree.root_block, tree.current_generation + 1)
+    var missing = 0
+    i = 1
+    while i <= 71:
+        if not bytes_equal(remounted.search(make_key(i)), payload):
+            missing = missing + 1
+        i = i + 1
+    check_int("no key is lost when dead bytes push a node past a block", missing, 0)
+    var oversized = 0
+    var checked = 0
+    check_nodes_fit(remounted, remounted.root_block, oversized, checked)
+    check_int("the amortized node fits a block", oversized, 0)
+
 proc test_insert_into_damaged_root():
     print("")
     print("Insert into a damaged root:")
@@ -520,6 +549,7 @@ proc main():
     test_scan()
     test_update_does_not_grow_data_area()
     test_split_on_serialized_size()
+    test_replacement_garbage_before_insert()
     test_insert_into_damaged_root()
     print("")
     print("Results: " + str(TESTS_PASSED) + "/" + str(TESTS_RUN) + " passed")

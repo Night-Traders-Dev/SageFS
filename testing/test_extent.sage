@@ -135,19 +135,20 @@ proc test_merge_adjacent_extents():
     let btree_eng = btree.BTreeEngine(alloc, 0, 1)
     let et = extent.ExtentTree(btree_eng)
 
-    et.insert_extent(1, 0, 100, 50)
-    et.insert_extent(1, 50, 150, 50)
+    let BS: Int = 4096
+    et.insert_extent(1, 0, 100, BS)
+    et.insert_extent(1, BS, 101, BS)
 
     let ext = et.lookup_extent(1, 0)
     eq(ext.file_offset, 0, "Merged extent offset")
     eq(ext.block_addr, 100, "Merged extent block")
-    eq(ext.length, 100, "Merged extent length")
+    eq(ext.length, 2 * BS, "Merged extent length")
 
-    let ext2 = et.lookup_extent(1, 75)
+    let ext2 = et.lookup_extent(1, BS + 75)
     eq(ext2.file_offset, 0, "Merged mid offset")
-    eq(ext2.length, 100, "Merged mid length")
+    eq(ext2.length, 2 * BS, "Merged mid length")
 
-    let ext3 = et.lookup_extent(1, 100)
+    let ext3 = et.lookup_extent(1, 2 * BS)
     eq(ext3, nil, "Beyond merged extent")
 
     print "  PASS test_merge_adjacent_extents"
@@ -158,16 +159,36 @@ proc test_no_merge_when_not_physically_contiguous():
     let btree_eng = btree.BTreeEngine(alloc, 0, 1)
     let et = extent.ExtentTree(btree_eng)
 
-    et.insert_extent(1, 0, 100, 50)
-    et.insert_extent(1, 50, 999, 50)
+    let BS: Int = 4096
+    et.insert_extent(1, 0, 100, BS)
+    et.insert_extent(1, BS, 999, BS)
 
     let e1 = et.lookup_extent(1, 0)
     eq(e1.block_addr, 100, "First extent unmerged")
 
-    let e2 = et.lookup_extent(1, 60)
+    let e2 = et.lookup_extent(1, BS + 60)
     eq(e2.block_addr, 999, "Second extent unmerged")
 
     print "  PASS test_no_merge_when_not_physically_contiguous"
+
+
+proc test_no_merge_for_partial_block_runs():
+    let alloc = MockAllocator()
+    let btree_eng = btree.BTreeEngine(alloc, 0, 1)
+    let et = extent.ExtentTree(btree_eng)
+
+    ## A 50-byte run does not fill block 100, so the byte at file offset 50
+    ## still belongs to block 100, not to block 150. Treating the length as a
+    ## block count merged these into one extent mapping offset 50 to block 101.
+    et.insert_extent(1, 0, 100, 50)
+    et.insert_extent(1, 50, 150, 50)
+
+    let e1 = et.lookup_extent(1, 0)
+    eq(e1.block_addr, 100, "Partial first run unmerged")
+    let e2 = et.lookup_extent(1, 60)
+    eq(e2.block_addr, 150, "Partial second run unmerged")
+
+    print "  PASS test_no_merge_for_partial_block_runs"
 
 
 proc test_truncate():
@@ -361,20 +382,84 @@ proc test_merge_up_to_max_len():
     let btree_eng = btree.BTreeEngine(alloc, 0, 1)
     let et = extent.ExtentTree(btree_eng)
 
-    # Insert two 16000-block extents that should merge to under MAX
-    et.insert_extent(1, 0, 100, 16000)
-    et.insert_extent(1, 16000, 16100, 16000)
+    ## MAX_EXTENT_LEN is 32768 bytes, or eight 4096-byte blocks.
+    let BS: Int = 4096
+    et.insert_extent(1, 0, 100, 4 * BS)
+    et.insert_extent(1, 4 * BS, 104, 4 * BS)
     let e = et.lookup_extent(1, 0)
-    eq(e.length, 32000, "Merged within MAX")
+    eq(e.length, 8 * BS, "Merged within MAX")
 
-    # Insert a third that would push past MAX — should NOT merge
-    et.insert_extent(1, 32000, 32100, 16000)
+    # Insert a third that would push past MAX: it must start its own run.
+    et.insert_extent(1, 8 * BS, 108, BS)
     let e1 = et.lookup_extent(1, 0)
-    eq(e1.length, 32000, "First extent capped at 32000")
-    let e2 = et.lookup_extent(1, 32000)
-    eq(e2.length, 16000, "Third extent not merged")
+    eq(e1.length, 8 * BS, "First extent capped at MAX")
+    let e2 = et.lookup_extent(1, 8 * BS)
+    eq(e2.length, BS, "Third extent not merged")
 
     print "  PASS test_merge_up_to_max_len"
+
+
+proc test_cross_leaf_merge():
+    let alloc = MockAllocator()
+    let btree_eng = btree.BTreeEngine(alloc, 0, 1)
+    let et = extent.ExtentTree(btree_eng)
+
+    ## Enough gapped records to put several leaves under the root. Bridging
+    ## each gap exercises merges where the predecessor or successor is in a
+    ## different leaf, including the leaf-boundary case that previously treated
+    ## a sibling internal node as a leaf.
+    let count: Int = 400
+    var i = 0
+    while i < count:
+        et.insert_extent(1, i * 8192, 1000 + i * 2, 4096)
+        i = i + 1
+    let before = len(et._collect_extents(1))
+    eq(before, count, "Gapped extents stay separate")
+
+    i = 0
+    while i < count:
+        et.insert_extent(1, i * 8192 + 4096, 1001 + i * 2, 4096)
+        i = i + 1
+    let after = len(et._collect_extents(1))
+    ## 800 filled blocks, max 8 blocks per extent, so exactly 100 runs.
+    eq(after, 100, "Bridging writes coalesce into maximal runs")
+    let whole = et.lookup_extent(1, 0)
+    eq(whole.length, 32768, "First run reaches MAX_EXTENT_LEN")
+
+    ## Reload from the root the way a mount does. A delete that corrupts a
+    ## parent pointer can still look fine through the nodes cached in memory.
+    let btree_eng2 = btree.BTreeEngine(alloc, btree_eng.root_block, 2)
+    let et2 = extent.ExtentTree(btree_eng2)
+    let reloaded = len(et2._collect_extents(1))
+    eq(reloaded, 100, "Reloaded tree has the same extents")
+
+    print "  PASS test_cross_leaf_merge"
+
+
+proc test_sequential_runs_reload():
+    let alloc = MockAllocator()
+    let btree_eng = btree.BTreeEngine(alloc, 0, 1)
+    let et = extent.ExtentTree(btree_eng)
+
+    let BS: Int = 4096
+    var i = 0
+    while i < 2048:
+        et.insert_extent(1, i * BS, 100 + i, BS)
+        i = i + 1
+
+    let btree_eng2 = btree.BTreeEngine(alloc, btree_eng.root_block, 2)
+    let et2 = extent.ExtentTree(btree_eng2)
+    let exts = et2._collect_extents(1)
+    eq(len(exts), 256, "Sequential writes reload as maximal runs")
+    var total: Int = 0
+    var j = 0
+    while j < len(exts):
+        eq(exts[j].length, 32768, "Run length is MAX_EXTENT_LEN")
+        total = total + exts[j].length
+        j = j + 1
+    eq(total, 2048 * BS, "Runs cover the whole file")
+
+    print "  PASS test_sequential_runs_reload"
 
 
 proc main():
@@ -383,6 +468,7 @@ proc main():
     test_insert_multiple_and_range()
     test_merge_adjacent_extents()
     test_no_merge_when_not_physically_contiguous()
+    test_no_merge_for_partial_block_runs()
     test_truncate()
     test_truncate_removes_past_extents()
     test_punch_hole_middle()
@@ -392,6 +478,8 @@ proc main():
     test_serialization_roundtrip()
     test_insert_single_past_max_len()
     test_merge_up_to_max_len()
+    test_cross_leaf_merge()
+    test_sequential_runs_reload()
     print("  checks: " + str(checks_passed) + " passed, " + str(checks_failed) + " failed")
     if checks_failed == 0:
         print "ALL TESTS PASSED"

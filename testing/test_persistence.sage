@@ -117,10 +117,11 @@ proc main():
     check_int("write reports the full count", fs.write(fd, payload), size)
     fs.close(fd)
 
-    ## One extent per block, so two.
+    ## Sequential allocations are physically adjacent, so the blocks merge
+    ## into one run.
     let ino = fs.resolve_path("/big.bin")
     let extents = fs.extent._collect_extents(ino)
-    check_int("two extents recorded for a two-block file", len(extents), 2)
+    check_int("one merged extent recorded for a two-block file", len(extents), 1)
     check("extent tree has a root now", fs.extent.btree.root_block > 0, true)
 
     let before = fs.read_inode_data(ino)
@@ -134,7 +135,7 @@ proc main():
     check("remount", fs2.mount(), true)
     check_int("extent tree root restored", fs2.extent.btree.root_block,
               fs.sb.extent_root_blk)
-    check_int("extents survive the remount", len(fs2.extent._collect_extents(ino)), 2)
+    check_int("merged extent survives the remount", len(fs2.extent._collect_extents(ino)), 1)
 
     let st = fs2.stat("/big.bin")
     check("file exists after remount", st["exists"], true)

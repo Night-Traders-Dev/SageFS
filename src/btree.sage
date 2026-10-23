@@ -578,15 +578,17 @@ class BTreeEngine:
         if node.num_items <= 1:
             return false
         if node.is_leaf:
-            ## Count live item bytes, not bytes_len(data_area): a replaced value
-            ## leaves its old bytes behind until compaction, and treating that
-            ## garbage as live would split a node that already fits.
-            var live: Int = 40
-            var i = 0
-            while i < node.num_items:
-                live = live + 24 + node.items[i].data_size
-                i = i + 1
-            return live > BTREE_NODE_SIZE
+            ## A replaced value leaves its old bytes in data_area until
+            ## compaction. Serialization writes the whole area, not just the
+            ## live bytes, so a node whose live values fit can still serialize
+            ## past one block and be truncated by the allocator. Reclaim the
+            ## dead bytes before making the size decision; if the compacted
+            ## node still does not fit, split it.
+            var size: Int = 24 * node.num_items + bytes_len(node.data_area)
+            if 40 + size > BTREE_NODE_SIZE:
+                node.compact_data_area()
+                size = 24 * node.num_items + bytes_len(node.data_area)
+            return 40 + size > BTREE_NODE_SIZE
         return 40 + 32 * node.num_items > BTREE_NODE_SIZE
 
     proc cow_node(self, node):
