@@ -2128,6 +2128,7 @@ class VFS:
                 ## Set when phys_blk moved to a different block than the extent
                 ## named, which is what makes the extent need rewriting.
                 var wrote_cow = false
+                var dedup_hit = false
                 ## A dedup hit on a block this file did not have mapped yet (an
                 ## append or a hole) needs a new extent record, not a replacement.
                 var mapped_dedup_new = false
@@ -2147,6 +2148,30 @@ class VFS:
                     let room = bs - (off_in_ext % bs)
                     if room < chunk_len:
                         chunk_len = room
+                let chunk: Bytes = bytes(chunk_len)
+                bytes_copy_range(chunk, 0, data, placed, chunk_len)
+                ## Where in the block this chunk belongs, not always the start.
+                var chunk_off: Int = 0
+                if existing != nil:
+                    chunk_off = (target_off - existing.file_offset) % bs
+
+                ## A full block being appended has no old extent to copy and no
+                ## COW step, so dedup can be checked before allocating. A hit
+                ## then avoids both the allocation and the write of bytes that
+                ## are already in that block.
+                var dedup_fp: String = ""
+                var dedup_checked = false
+                if existing == nil and chunk_len == bs:
+                    dedup_fp = self.dedup.compute_fingerprint(chunk)
+                    dedup_checked = true
+                    let existing_addr = self.dedup.check_fp(dedup_fp)
+                    if existing_addr >= 0:
+                        phys_blk = existing_addr
+                        mapped_dedup_new = true
+                        allocated_new = false
+                        dedup_hit = true
+                        self.dedup.inc_ref(existing_addr)
+
                 if phys_blk < 0:
                     let alloc_info = self._alloc_block_addr("warm")
                     if alloc_info == nil:
@@ -2155,12 +2180,8 @@ class VFS:
                     phys_blk = alloc_info["physical_blk"]
                     alloc_nid = alloc_info["nid"]
                     allocated_new = true
-                let chunk: Bytes = bytes(chunk_len)
-                bytes_copy_range(chunk, 0, data, placed, chunk_len)
-                ## Where in the block this chunk belongs, not always the start.
-                var chunk_off: Int = 0
-                if existing != nil:
-                    chunk_off = (target_off - existing.file_offset) % bs
+                    if dedup_checked:
+                        self.dedup.add_fp(dedup_fp, phys_blk)
 
                 ## Copy-on-write, before anything is written and before any
                 ## sharing decision, because both of the steps below assume the
@@ -2198,7 +2219,7 @@ class VFS:
                 ## fingerprint meaningfully, and registering one would pin the
                 ## block as the canonical home for content that is really a prefix
                 ## of something longer.
-                if chunk_len == bs and chunk_off == 0:
+                if not dedup_checked and chunk_len == bs and chunk_off == 0:
                     ## Hash once: the check and the registration below both need
                     ## the same fingerprint, and hashing a block walks all 4096
                     ## bytes in the interpreter.
@@ -2219,10 +2240,12 @@ class VFS:
                             mapped_dedup_new = true
                         allocated_new = false
                         self.dedup.inc_ref(existing_addr)
+                        dedup_hit = true
                     else:
                         self.dedup.add_fp(chunk_fp, phys_blk)
 
-                self._write_block(phys_blk, chunk, chunk_off)
+                if not dedup_hit:
+                    self._write_block(phys_blk, chunk, chunk_off)
                 ## Copy-on-write first, and this ordering is load-bearing. A
                 ## copy-on-write is also a fresh allocation, so testing allocated_new
                 ## first recorded the extent with this chunk's length: a 64-byte
