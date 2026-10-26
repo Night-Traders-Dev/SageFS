@@ -15,6 +15,8 @@ let BTREE_MIN_KEYS = btree.BTREE_MIN_KEYS
 
 var TESTS_RUN: Int = 0
 var TESTS_PASSED: Int = 0
+var NODES_CHECKED: Int = 0
+var NODES_OVERSIZED: Int = 0
 
 proc check_int(name: String, got: Int, expected: Int):
     TESTS_RUN = TESTS_RUN + 1
@@ -23,6 +25,9 @@ proc check_int(name: String, got: Int, expected: Int):
         print("  PASS  " + name)
     else:
         print("  FAIL  " + name + "  got=" + str(got) + " expected=" + str(expected))
+
+proc check(name: String, got: Bool, expected: Bool):
+    check_bool(name, got, expected)
 
 proc check_bool(name: String, got: Bool, expected: Bool):
     TESTS_RUN = TESTS_RUN + 1
@@ -343,15 +348,15 @@ proc test_scan():
     check_count("count after deleting every key", many.count(), 0)
     check_count("scan after deleting every key", len(many.scan()), 0)
 
-proc check_nodes_fit(tree, addr: Int, oversized: Int, checked: Int):
+proc check_nodes_fit(tree, addr: Int):
     let node = tree.read_node(addr)
-    checked = checked + 1
+    NODES_CHECKED = NODES_CHECKED + 1
     if bytes_len(node.serialize()) > BTREE_NODE_SIZE:
-        oversized = oversized + 1
+        NODES_OVERSIZED = NODES_OVERSIZED + 1
     if not node.is_leaf:
         var i: Int = 0
         while i < len(node.pointers):
-            check_nodes_fit(tree, node.pointers[i].block_addr, oversized, checked)
+            check_nodes_fit(tree, node.pointers[i].block_addr)
             i = i + 1
 
 proc make_blob(n: Int) -> Bytes:
@@ -391,11 +396,11 @@ proc test_split_on_serialized_size():
     check_int("and scan agrees", len(tree.scan()), 41)
 
     ## Every node the tree can reach must fit a block, or writing it loses data.
-    var oversized: Int = 0
-    var checked: Int = 0
-    check_nodes_fit(tree, tree.root_block, oversized, checked)
-    check("the tree has nodes to check", checked > 0, true)
-    check_int("no reachable node exceeds a block", oversized, 0)
+    NODES_OVERSIZED = 0
+    NODES_CHECKED = 0
+    check_nodes_fit(tree, tree.root_block)
+    check("the tree has nodes to check", NODES_CHECKED > 0, true)
+    check_int("no reachable node exceeds a block", NODES_OVERSIZED, 0)
 
     ## And the keys whose records fell past the boundary last time are readable.
     var missing: Int = 0
@@ -427,10 +432,10 @@ proc test_split_on_serialized_size():
         else:
             tree2.insert(make_key(k), make_blob(200))
         k = k + 1
-    oversized = 0
-    checked = 0
-    check_nodes_fit(tree2, tree2.root_block, oversized, checked)
-    check_int("replacing every value keeps every node in a block", oversized, 0)
+    NODES_OVERSIZED = 0
+    NODES_CHECKED = 0
+    check_nodes_fit(tree2, tree2.root_block)
+    check_int("replacing every value keeps every node in a block", NODES_OVERSIZED, 0)
     check_int("replacing every value keeps every key", tree2.count(), 41)
     missing = 0
     k = 1
@@ -464,10 +469,10 @@ proc test_replacement_garbage_before_insert():
             missing = missing + 1
         i = i + 1
     check_int("no key is lost when dead bytes push a node past a block", missing, 0)
-    var oversized = 0
-    var checked = 0
-    check_nodes_fit(remounted, remounted.root_block, oversized, checked)
-    check_int("the amortized node fits a block", oversized, 0)
+    NODES_OVERSIZED = 0
+    NODES_CHECKED = 0
+    check_nodes_fit(remounted, remounted.root_block)
+    check_int("the amortized node fits a block", NODES_OVERSIZED, 0)
 
 proc test_insert_into_damaged_root():
     print("")
@@ -475,7 +480,7 @@ proc test_insert_into_damaged_root():
     let alloc = MockAllocator()
     let tree = BTreeEngine(alloc, 0, 1)
     tree.insert(make_key(1), make_data(1))
-    let root_blk: Int = tree.root_block()
+    let root_blk: Int = tree.root_block
     check("a one-key tree has a root", root_blk > 0, true)
 
     var zeros = bytes()

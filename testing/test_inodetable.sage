@@ -87,9 +87,9 @@ proc test_inode_table_basics():
     ## No root yet, so not readable -- this is the "pre-v1.5 volume" signal.
     check("a fresh table is not readable", tbl.is_readable(), false)
 
-    tbl.put(1, 0x41ED, 0, "", "aabb")
-    tbl.put(2, 0x81A4, 0, "", "")
-    tbl.put(3, 0x81A4, 5, "", "0102ff")
+    tbl.put(1, 0x41ED, 0, "", "aabb", 0)
+    tbl.put(2, 0x81A4, 0, "", "", 0)
+    tbl.put(3, 0x81A4, 5, "", "0102ff", 0)
 
     check("three entries stored", tbl.count(), 3)
     check("a populated table has a root", tbl.root_block() > 0, true)
@@ -125,9 +125,9 @@ proc test_inode_table_replace():
     let alloc = MockBlockAllocator()
     let tbl = it_module.InodeTable(btree_module.BTreeEngine(alloc, 0, 1))
 
-    tbl.put(10, 0x81A4, 4, "", "aaaa")
-    tbl.put(10, 0x81A4, 6, "", "aabbccdd")
-    tbl.put(10, 0x81A4, 2, "", "ee")
+    tbl.put(10, 0x81A4, 4, "", "aaaa", 0)
+    tbl.put(10, 0x81A4, 6, "", "aabbccdd", 0)
+    tbl.put(10, 0x81A4, 2, "", "ee", 0)
 
     check_int("replacing does not add entries", tbl.count(), 1)
     check_int("replace updates the size", tbl.get(10)["size"], 2)
@@ -143,7 +143,7 @@ proc test_inode_table_replace():
     ## and exercises the tree rather than a single leaf.
     var i: Int = 100
     while i < 500:
-        tbl.put(i, 0x81A4, i, "", "dd")
+        tbl.put(i, 0x81A4, i, "", "dd", 0)
         i = i + 1
     check_int("a multi-leaf table holds every inode", tbl.count(), 401)
     let all = tbl.scan()
@@ -170,7 +170,7 @@ proc test_inode_table_root_damage():
     print("InodeTable damaged root:")
     let alloc = MockBlockAllocator()
     let tbl = it_module.InodeTable(btree_module.BTreeEngine(alloc, 0, 1))
-    tbl.put(1, 0x41ED, 0, "", "aabb")
+    tbl.put(1, 0x41ED, 0, "", "aabb", 0)
     let root = tbl.root_block()
     check("a good root is readable", tbl.is_readable(), true)
 

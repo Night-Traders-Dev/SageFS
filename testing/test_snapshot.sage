@@ -206,7 +206,7 @@ proc test_writable_clone():
     check("clone starts at snapshot extent root", clone.root_extent, 52)
     check_bool("clone is writable", clone.writable)
     check_bool("clone has its own id", clone.id != subvol.id)
-    check("original snapshot still read-only", snap.is_read_only())
+    check_bool("original snapshot still read-only", snap.is_read_only())
     check_nil("clone missing from original subvolume",
               subvol.get_snapshot("clone"))
 
