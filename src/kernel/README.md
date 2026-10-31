@@ -31,7 +31,11 @@ sudo umount /mnt/sagefs
 
 ## Current Status
 
-- Module loads, `mount -t sagefs none /mnt` works
-- `stat` on root inode succeeds
-- `ls` and `umount` trigger OOM crash (i_lru/kernel 7.1 compatibility issue)
-- Block device path (`get_tree_bdev`) not yet tested
+- Module loads and unloads cleanly
+- `mount -t sagefs none /mnt` works, `stat` and `ls` on the root succeed
+- `umount` works; the superblock is released with `kill_anon_super`
+- Inode cache uses `alloc_inode_sb` and an `inode_init_once` constructor, which
+  fixed the i_lru/kernel 7.1 OOM crash on `ls` and `umount`
+- Directory iteration tracks `ctx->pos` correctly, so `ls` no longer loops
+- Block device path (`get_tree_bdev`) is not implemented yet; the driver is
+  nodev-only and does not parse the on-disk superblock or inode table

@@ -138,12 +138,11 @@ static struct inode *sagefs_alloc_inode(struct super_block *sb)
 {
 	struct sagefs_inode_info *ei;
 
-	ei = kmem_cache_zalloc(sagefs_inode_cachep, GFP_KERNEL);
+	ei = alloc_inode_sb(sb, sagefs_inode_cachep, GFP_KERNEL);
 	if (!ei)
 		return NULL;
 
 	mutex_init(&ei->lock);
-	INIT_LIST_HEAD(&ei->vfs_inode.i_lru);
 	ei->ino = 0;
 	ei->mode = 0;
 	ei->size = 0;
@@ -156,6 +155,13 @@ static void sagefs_destroy_inode(struct inode *inode)
 {
 	struct sagefs_inode_info *ei = container_of(inode, struct sagefs_inode_info, vfs_inode);
 	kmem_cache_free(sagefs_inode_cachep, ei);
+}
+
+static void sagefs_inode_init_once(void *data)
+{
+	struct sagefs_inode_info *ei = data;
+
+	inode_init_once(&ei->vfs_inode);
 }
 
 static int sagefs_write_inode(struct inode *inode, struct writeback_control *wbc)
@@ -264,11 +270,8 @@ static struct inode *sagefs_iget(struct super_block *sb, unsigned long ino)
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
 
-	{
-		struct sagefs_inode_info *ei_check = container_of(inode, struct sagefs_inode_info, vfs_inode);
-		if (ei_check->ino != 0)
-			return inode;
-	}
+	if (!(inode_state_read(inode) & I_NEW))
+		return inode;
 
  	ret = sagefs_read_inode_entry(sb, ino, &mode, &size, &data, &data_len);
 	if (ret < 0) {
@@ -519,7 +522,9 @@ static ssize_t sagefs_write_iter(struct kiocb *iocb, struct iov_iter *iter)
 	size_t count = iov_iter_count(iter);
 	loff_t pos = iocb->ki_pos;
 
-	if (pos + count > SAGEFS_MAX_INLINE_DATA)
+	if (pos >= SAGEFS_MAX_INLINE_DATA)
+		return -EFBIG;
+	if (count > SAGEFS_MAX_INLINE_DATA - pos)
 		count = SAGEFS_MAX_INLINE_DATA - pos;
 
 	if (copy_from_user(ei->inline_data + pos,
@@ -581,7 +586,6 @@ static int sagefs_readdir(struct file *filp, struct dir_context *ctx)
 	size_t raw_len;
 	__u16 count;
 	size_t off, i;
-	loff_t pos = ctx->pos;
 
 	if (ei->inline_len < 4)
 		return 0;
@@ -618,13 +622,14 @@ static int sagefs_readdir(struct file *filp, struct dir_context *ctx)
 	count = raw[0] | (raw[1] << 8);
 	off = 2;
 
-	if (pos == 0) {
-		ctx->pos = 1;
+	if (ctx->pos == 0) {
 		if (!dir_emit_dots(filp, ctx)) {
 			kfree(raw);
 			return 0;
 		}
 	}
+	if (ctx->pos < 2)
+		ctx->pos = 2;
 
 	for (i = 0; i < count && off + 7 <= raw_len; i++) {
 		__u32 entry_ino;
@@ -644,19 +649,22 @@ static int sagefs_readdir(struct file *filp, struct dir_context *ctx)
 		name = (const char *)(raw + off);
 		off += name_len;
 
-		if (pos > 1) {
-			pos--;
+		/* ctx->pos is the next entry to emit: the two dot entries
+		 * occupy positions 0 and 1, so real entry i lives at i + 2.
+		 * The old code decremented a local copy and never advanced
+		 * past the emitted entry, which made ls read the same
+		 * entries forever.
+		 */
+		if ((loff_t)i + 2 < ctx->pos)
 			continue;
-		}
 
-		ctx->pos = pos + 1;
+		ctx->pos = (loff_t)i + 3;
 		if (!dir_emit(ctx, name, name_len, entry_ino,
 			      ftype == 0 ? DT_UNKNOWN :
 			      ftype == 1 ? DT_DIR : DT_REG)) {
 			kfree(raw);
 			return 0;
 		}
-		pos++;
 	}
 
 	kfree(raw);
@@ -836,7 +844,6 @@ static int sagefs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_root = d_make_root(root_inode);
 	if (!sb->s_root) {
 		printk(KERN_ERR "sagefs: d_make_root failed\n");
-		iput(root_inode);
 		kfree(sbi);
 		sb->s_fs_info = NULL;
 		return -ENOMEM;
@@ -926,7 +933,7 @@ static int sagefs_init_fs_context(struct fs_context *fc)
 
 static void sagefs_kill_sb(struct super_block *sb)
 {
-	kill_block_super(sb);
+	kill_anon_super(sb);
 }
 
 static struct file_system_type sagefs_fs_type = {
@@ -934,7 +941,6 @@ static struct file_system_type sagefs_fs_type = {
 	.name = "sagefs",
 	.init_fs_context = sagefs_init_fs_context,
 	.kill_sb = sagefs_kill_sb,
-	.fs_flags = FS_REQUIRES_DEV,
 };
 
 /* ===========================================================================
@@ -949,7 +955,8 @@ static int __init sagefs_init(void)
 
 	sagefs_inode_cachep = kmem_cache_create("sagefs_inode_cache",
 						sizeof(struct sagefs_inode_info),
-						NULL, SLAB_HWCACHE_ALIGN | SLAB_RECLAIM_ACCOUNT);
+						0, SLAB_RECLAIM_ACCOUNT | SLAB_ACCOUNT,
+						sagefs_inode_init_once);
 	if (!sagefs_inode_cachep)
 		return -ENOMEM;
 

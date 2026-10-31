@@ -3332,29 +3332,3 @@ class VFS:
         if alloc == nil or not alloc.is_success():
             return 0
         return alloc.physical_blk
-    proc _inode_is_open(self, ino: Int) -> Bool:
-        for f in self.fds:
-            if f != nil and f.ino == ino:
-                return true
-        return false
-
-    proc write_block(self, blk: Int, data: Bytes):
-        ## Stage for the journal only while a metadata transaction is open.
-        ##
-        ## write_block() is the device every path goes through, including
-        ## ordinary data writes inside the transaction write() opens, and a redo
-        ## image per 4 KiB of file data would fill the 32-block region. What needs
-        ## the guarantee is the metadata: the inode tree, where a torn write loses
-        ## inodes outright.
-        if self.journal_stage and self.txmgr != nil and self.txmgr.current != nil:
-            self.txmgr.stage_update(blk, data)
-        self._write_block(blk, data)
-
-    proc read_block(self, blk: Int) -> Bytes:
-        return self._read_block(blk)
-
-    proc alloc_block(self) -> Int:
-        let alloc = self.allocator.allocate_node_block("warm")
-        if alloc == nil or not alloc.is_success():
-            return 0
-        return alloc.physical_blk

@@ -329,12 +329,18 @@ SageFS integrates Python-like readable and C-like performant SageLang to deliver
 
 - **Performance**:
   - `benchmark/bench_all.sage` runs sequential and random 4 KiB I/O plus
-    metadata operations (`sage-c --runtime bytecode -I . ../benchmark/bench_all.sage [seq_mb] [rand_ops] [meta_ops]`)
-  - Current interpreted-runtime baseline: ~1.7 MB/s sequential write,
-    ~27 MB/s sequential read, ~430 metadata ops/s for the 8 MiB / 512-op
-    harness defaults. A 32 MiB run sustains ~1.6 MB/s write and ~21 MB/s
-    read. These numbers measure the SageVM path with only the metadata window
-    resident, not a kernel block device
+    metadata operations. `./sagemake bench` compiles it with the native C
+    backend and runs it; `./sagemake bench --bytecode` runs the VM path.
+    The harness arguments are `[seq_mb] [rand_ops] [meta_ops]`.
+  - Current bytecode-runtime baseline for the 8 MiB / 512-op / 60-file
+    harness defaults: ~9.7 MB/s sequential write, ~160-196 MB/s sequential
+    read, ~6.6-7.1 MB/s random write, ~42-46 MB/s random read, and ~4.0k
+    metadata ops/s.
+  - The native C backend (`sage-c --compile ... -O2`) runs the same harness
+    at ~18-20 MB/s sequential write, ~340-390 MB/s sequential read,
+    ~13-15 MB/s random write, ~94-131 MB/s random read, and ~5-7k metadata
+    ops/s. These numbers measure the SageFS VFS path with only the metadata
+    window resident, not a kernel block device.
   - The B+ tree caches parsed nodes and validates them against a block
     fingerprint, so traversals no longer deserialize every node; serialized
     keys are cached after first use. Together these removed most of the
@@ -383,14 +389,17 @@ throughput. `benchmark/bench_all.sage` is the reproducible before/after driver.
 ### Build
 
 ```bash
-# Compile the filesystem tools (SageVM backend — recommended)
+# Compile the filesystem tools (native C backend when available)
 ./sagemake build
 
 # Optionally, compile against SageVM stack and register modes
 ./sagemake build --build-vm-stack --build-vm-riscv
 ```
 
-> **Note:** The native C backend does not support `bytes_*` builtins. `./sagemake build
+> **Note:** The native C backend now supports `Bytes` and the `bytes_*`
+> builtins. `./sagemake build` compiles `mkfs.sagefs` natively when `sage-c`
+> provides the C backend; otherwise it falls back to the SageVM bytecode
+> backend.
 
 #### Toolchain
 
@@ -412,8 +421,6 @@ A `sage-c` left over from an older SageLang release keeps working and reports no
 error, so a mismatch here does not announce itself. It did exactly that here: a
 month-old `sage-c` lacked `mem_copy_to_ptr`, and four test files failed on
 "Undefined variable" while the freshly built `sage` passed all four.
-
-` automatically falls back to the SageVM bytecode backend, which fully supports all `Bytes` operations.
 
 ### Format a Disk Image
 

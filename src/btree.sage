@@ -519,12 +519,12 @@ class BTreeEngine:
         let data = self.allocator.read_block(block_addr)
         if dict_has(self.node_cache, key):
             let cached = self.node_cache[key]
-            if cached.source_hash == hash(data):
+            if cached.source_hash == crc32c_native(data):
                 return cached
         let node = BTreeNode()
         node.block_addr = block_addr
         node.deserialize(data)
-        node.source_hash = hash(data)
+        node.source_hash = crc32c_native(data)
         self._cache_node(node)
         return node
 
@@ -551,7 +551,7 @@ class BTreeEngine:
         ## fresh root looked damaged and insert rebuilt the tree on the next
         ## write.
         node.valid = true
-        node.source_hash = hash(data)
+        node.source_hash = crc32c_native(data)
         self._cache_node(node)
 
     proc needs_split(self, node) -> Bool:

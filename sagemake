@@ -79,6 +79,7 @@ ROOT = Path(__file__).resolve().parent
 BUILD_DIR = ROOT / "build"
 SRC_DIR = ROOT / "src"
 TEST_DIR = ROOT / "testing"
+BENCH_DIR = ROOT / "benchmark"
 BINARY_NAME = "mkfs.sagefs"
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -163,19 +164,17 @@ def cmd_build(args: list[str]) -> None:
     # Full filesystem build: bundle and validate the ENTIRE component graph.
     run(["sagevm", "compile", str(SRC_DIR / "all.sage"), str(BUILD_DIR / "sagefs_full.sgvm")])
 
-    # Primary entry binary: try the native C backend first; it is unavailable
-    # in this SageLang build because it does not implement `Bytes` code
-    # generation (every `bytes*` builtin fails with "unknown call target ...
-    # in compiled code"). Fall back to the SageVM backend, which supports
-    # `Bytes`, and emit a runnable wrapper that executes the entry through the
-    # `sage` bytecode runtime (the only execution path that forwards CLI args
-    # to sys.args()).
+    # Primary entry binary: prefer the native C backend. Current SageLang
+    # implements the `Bytes` builtins in compiled code, so mkfs.sage can be
+    # emitted as a standalone ELF. Fall back to the SageVM backend for older
+    # toolchains and emit a runnable wrapper that executes the entry through
+    # the `sage` bytecode runtime.
     native_ok = run_checked([
         "sage-c", "--compile", str(SRC_DIR / "mkfs.sage"),
         "-o", str(BUILD_DIR / BINARY_NAME), "-O3",
     ])
     if not native_ok:
-        step_warn("native compile unavailable for Bytes; using SageVM backend")
+        step_warn("native compile unavailable; using SageVM backend")
         vm_bin = BUILD_DIR / "mkfs.sgvm"
         run(["sagevm", "compile", str(SRC_DIR / "mkfs.sage"), str(vm_bin)])
         write_vm_wrapper(BUILD_DIR / BINARY_NAME, SRC_DIR / "mkfs.sage")
@@ -301,6 +300,27 @@ def cmd_clean(args: list[str]) -> None:
             step_fail(f"failed to remove build dir: {e}")
     ok()
 
+def cmd_bench(args: list[str]) -> None:
+    banner("bench — SageFS")
+    check_dependencies()
+    mode = "native"
+    if args and args[0] == "--bytecode":
+        mode = "bytecode"
+        args = args[1:]
+
+    if mode == "bytecode":
+        section("Bytecode benchmark")
+        run(["sage-c", "--runtime", "bytecode", "-I", ".",
+             str(BENCH_DIR / "bench_all.sage")] + args, cwd=SRC_DIR)
+        return
+
+    section("Native benchmark")
+    BUILD_DIR.mkdir(parents=True, exist_ok=True)
+    binary = BUILD_DIR / "bench_native"
+    run(["sage-c", "--compile", str(BENCH_DIR / "bench_all.sage"),
+         "-o", str(binary), "-I", ".", "-O2"], cwd=SRC_DIR)
+    run([str(binary)] + args)
+
 def cmd_all(args: list[str]) -> None:
     cmd_build(args)
     cmd_test(args)
@@ -325,6 +345,7 @@ def main() -> None:
     commands = {
         "build": cmd_build,
         "test": cmd_test,
+        "bench": cmd_bench,
         "install": cmd_install,
         "clean": cmd_clean,
         "all": cmd_all,
@@ -335,6 +356,8 @@ def main() -> None:
         print("  Options for build:")
         print("    --build-vm-stack   Compile against SageVM stack mode")
         print("    --build-vm-riscv   Compile against SageVM register (riscv) mode")
+        print("  Options for bench:")
+        print("    --bytecode         Run through the bytecode VM instead of native")
         print()
         sys.exit(1)
     cmd = sys.argv[1]
