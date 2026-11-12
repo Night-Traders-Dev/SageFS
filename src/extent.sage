@@ -62,6 +62,10 @@ class ExtentTree:
 
     proc init(self, tree_engine: btree.BTreeEngine, block_size: Int = 4096):
         self.btree = tree_engine
+        self.pending = {}
+        self.pending_starts = {}
+        self.pending_unaligned = {}
+        self.pending_count = 0
         ## Block size in bytes. Needed because extents are block-granular:
         ## punch_hole() has to convert a byte range into a block-number delta,
         ## and it was adding byte offsets straight to block addresses.
@@ -189,6 +193,9 @@ class ExtentTree:
     ## write and the whole append loop O(N^2). An indexed search for the first
     ## possible key answers the same question in O(log N).
     proc has_extents(self, ino: Int) -> Bool:
+        let pending_key: String = str(ino)
+        if dict_has(self.pending, pending_key) and len(self.pending[pending_key]) > 0:
+            return true
         let sgr = self._search_ge(self._key(ino, 0))
         if sgr == nil:
             return false
@@ -197,6 +204,7 @@ class ExtentTree:
 
     ## Collect all extents for the given inode.
     proc _collect_extents(self, ino: Int):
+        self.flush()
         var result = []
         var cur_offset: Int = 0
 
@@ -224,6 +232,7 @@ class ExtentTree:
 
     ## Delete all extents for the given inode from the B-tree.
     proc _delete_extents(self, ino: Int):
+        self.flush()
         var keys = []
         var cur_offset: Int = 0
         while true:
@@ -262,15 +271,59 @@ class ExtentTree:
         if length > MAX_EXTENT_LEN:
             length = MAX_EXTENT_LEN
 
-        # Merging is what turns adjacent single-block extents back into a run, and
-        # a run through a shared block points at whatever follows it in the
-        # allocator. Callers that may share pass allow_merge=false and store the
-        # record as-is, one block at a time. insert() replaces an existing value,
-        # so the non-merging path needs no separate exact-key delete.
+        if not allow_merge:
+            self.flush()
+            self._insert_extent_now(ino, file_offset, block_addr, length, false)
+            return true
+
+        let pending_key: String = str(ino)
+        if not dict_has(self.pending, pending_key):
+            self.pending[pending_key] = []
+            self.pending_starts[pending_key] = {}
+            self.pending_unaligned[pending_key] = false
+        let entries = self.pending[pending_key]
+        if len(entries) > 0:
+            let last = entries[len(entries) - 1]
+            let left_blocks: Int = self._full_block_span(last.length)
+            if left_blocks >= 0 and last.end_offset() == file_offset and last.block_addr + left_blocks == block_addr:
+                if last.length + length <= MAX_EXTENT_LEN:
+                    last.length = last.length + length
+                    if self.block_size > 0 and (length % self.block_size != 0 or last.length % self.block_size != 0):
+                        self.pending_unaligned[pending_key] = true
+                    return true
+        let pending_ext = Extent(file_offset, block_addr, length)
+        push(entries, pending_ext)
+        let starts = self.pending_starts[pending_key]
+        starts[str(file_offset)] = pending_ext
+        if self.block_size > 0 and (file_offset % self.block_size != 0 or length % self.block_size != 0):
+            self.pending_unaligned[pending_key] = true
+        self.pending_count = self.pending_count + 1
+        if self.pending_count >= 4096:
+            self.flush()
+        return true
+
+    proc flush(self):
+        if len(dict_keys(self.pending)) == 0:
+            return
+        let batches = self.pending
+        self.pending = {}
+        self.pending_starts = {}
+        self.pending_unaligned = {}
+        self.pending_count = 0
+        self.btree.begin_batch()
+        for key in dict_keys(batches):
+            let ino: Int = tonumber(key)
+            let entries = batches[key]
+            for entry in entries:
+                self._insert_extent_now(ino, entry.file_offset, entry.block_addr, entry.length, true)
+        self.btree.end_batch()
+
+    proc _insert_extent_now(self, ino: Int, file_offset: Int, block_addr: Int, length: Int,
+                            allow_merge: Bool):
         if not allow_merge:
             let plain = Extent(file_offset, block_addr, length)
             self.btree.insert(self._key(ino, file_offset), plain.serialize())
-            return true
+            return
 
         let new_key = self._key(ino, file_offset)
         let nb = self._search_neighbors(new_key)
@@ -395,6 +448,24 @@ class ExtentTree:
     ## Look up the extent containing the given logical file offset.
     ## Returns the Extent, or nil if no extent maps to the offset.
     proc lookup_extent(self, ino: Int, file_offset: Int) -> Extent:
+        let pending_key: String = str(ino)
+        if dict_has(self.pending, pending_key):
+            let starts = self.pending_starts[pending_key]
+            let start_key: String = str(file_offset)
+            if dict_has(starts, start_key):
+                return starts[start_key]
+            var scan_pending: Bool = true
+            if self.block_size > 0 and file_offset % self.block_size == 0:
+                if not self.pending_unaligned[pending_key]:
+                    scan_pending = false
+            if scan_pending:
+                let entries = self.pending[pending_key]
+                var pi: Int = len(entries) - 1
+                while pi >= 0:
+                    let pext = entries[pi]
+                    if pext.file_offset <= file_offset and pext.end_offset() > file_offset:
+                        return pext
+                    pi = pi - 1
         let sgr = self._search_ge(self._key(ino, file_offset))
         if sgr == nil:
             ## No extent *starts* at or after file_offset, so the only candidate is
@@ -451,6 +522,7 @@ class ExtentTree:
     ## 4 KiB with no error. Splitting the extent into prefix / replacement /
     ## suffix keeps the remaining blocks mapped.
     proc replace_block(self, ino: Int, file_offset: Int, new_block_addr: Int) -> Bool:
+        self.flush()
         let ext = self.lookup_extent(ino, file_offset)
         if ext == nil or self.block_size <= 0:
             return false

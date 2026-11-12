@@ -1142,9 +1142,9 @@ class VFS:
         ## directory entries naming it, and a directory's is 2 ("." plus its
         ## parent's entry) plus its subdirectory count. This is the same rule
         ## fsck checks, so the two agree by construction rather than by luck.
-        let refs: Dict[Int, Int] = {}
-        let subdirs: Dict[Int, Int] = {}
-        let visited: Dict[Int, Bool] = {}
+        let refs: Dict[String, Int] = {}
+        let subdirs: Dict[String, Int] = {}
+        let visited: Dict[String, Bool] = {}
         self._walk_link_counts(ROOT_INO, refs, subdirs, visited)
 
         let all_inos: Array = self.inode.list_inodes()
@@ -1153,12 +1153,13 @@ class VFS:
             if inode_obj == nil:
                 continue
             var want: Int = 0
+            let ino_key: String = str(ino)
             if inode_obj.is_dir():
                 want = 2
-                if dict_has(subdirs, ino):
-                    want = want + subdirs[ino]
-            elif dict_has(refs, ino):
-                want = refs[ino]
+                if dict_has(subdirs, ino_key):
+                    want = want + subdirs[ino_key]
+            elif dict_has(refs, ino_key):
+                want = refs[ino_key]
             if inode_obj.nlink != want:
                 inode_obj.nlink = want
                 ## Deliberately not marked dirty. A link count is derived from
@@ -1171,12 +1172,13 @@ class VFS:
                 ## the whole table looked modified and unmount rewrote all of it.
                 ## That is precisely the cost the inode table exists to remove.
 
-    proc _walk_link_counts(self, ino: Int, refs: Dict[Int, Int], subdirs: Dict[Int, Int],
-                           visited: Dict[Int, Bool]):
-        if dict_has(visited, ino):
+    proc _walk_link_counts(self, ino: Int, refs: Dict[String, Int], subdirs: Dict[String, Int],
+                           visited: Dict[String, Bool]):
+        let ino_key: String = str(ino)
+        if dict_has(visited, ino_key):
             return
-        visited[ino] = true
-        subdirs[ino] = 0
+        visited[ino_key] = true
+        subdirs[ino_key] = 0
         let inode_obj = self.inode.get_inode(ino)
         if inode_obj == nil or not inode_obj.is_dir():
             return
@@ -1196,12 +1198,13 @@ class VFS:
         else:
             children = self.read_dir_entries(ino)
         for entry in children:
-            if dict_has(refs, entry.ino):
-                refs[entry.ino] = refs[entry.ino] + 1
+            let entry_key: String = str(entry.ino)
+            if dict_has(refs, entry_key):
+                refs[entry_key] = refs[entry_key] + 1
             else:
-                refs[entry.ino] = 1
+                refs[entry_key] = 1
             if entry.file_type == dir_module.DT_DIR:
-                subdirs[ino] = subdirs[ino] + 1
+                subdirs[ino_key] = subdirs[ino_key] + 1
             self._walk_link_counts(entry.ino, refs, subdirs, visited)
 
     proc _persist_all(self):
@@ -1367,6 +1370,8 @@ class VFS:
             return false
         ## Flush dirty inode metadata first: the recorded root has to describe
         ## the tree as it is now, not as it was at the last unmount.
+        if self.extent != nil:
+            self.extent.flush()
         self._persist_all()
         var inode_root: Int = 0
         if self.itable != nil:
@@ -1478,6 +1483,8 @@ class VFS:
     proc unmount(self) -> Bool:
         if not self.mounted:
             return false
+        if self.extent != nil:
+            self.extent.flush()
         self._reap_unlinked()
         self._persist_all()
         if self.sb.image_size <= 0:
@@ -1871,6 +1878,8 @@ class VFS:
     proc close(self, fd: Int) -> Bool:
         if fd < 0 or fd >= len(self.fds) or self.fds[fd] == nil:
             return false
+        if self.extent != nil:
+            self.extent.flush()
         self.fds[fd] = nil
         ## Return the freed slot to the allocator.
         ##

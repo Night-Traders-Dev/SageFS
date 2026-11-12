@@ -506,6 +506,8 @@ class BTreeEngine:
         ## mutated by this engine and write_node() refreshes the entry, so the
         ## cached object is the same state the next read would parse.
         self.node_cache = {}
+        self.batch_depth = 0
+        self.dirty_nodes = {}
 
     proc _cache_node(self, node):
         let key: String = str(node.block_addr)
@@ -516,6 +518,8 @@ class BTreeEngine:
 
     proc read_node(self, block_addr: Int):
         let key: String = str(block_addr)
+        if self.batch_depth > 0 and dict_has(self.dirty_nodes, key):
+            return self.dirty_nodes[key]
         let data = self.allocator.read_block(block_addr)
         if dict_has(self.node_cache, key):
             let cached = self.node_cache[key]
@@ -543,6 +547,11 @@ class BTreeEngine:
         return self.read_node(self.root_block).valid
 
     proc write_node(self, node):
+        node.valid = true
+        if self.batch_depth > 0:
+            self.dirty_nodes[str(node.block_addr)] = node
+            self._cache_node(node)
+            return
         let data = node.serialize()
         self.allocator.write_block(node.block_addr, data)
         ## A node built in memory never ran deserialize(), so its valid flag is
@@ -550,9 +559,27 @@ class BTreeEngine:
         ## disk and got a valid node back; once reads are cached, an unmarked
         ## fresh root looked damaged and insert rebuilt the tree on the next
         ## write.
-        node.valid = true
         node.source_hash = crc32c_native(data)
         self._cache_node(node)
+
+    proc begin_batch(self):
+        self.batch_depth = self.batch_depth + 1
+
+    proc end_batch(self):
+        if self.batch_depth <= 0:
+            return
+        self.batch_depth = self.batch_depth - 1
+        if self.batch_depth > 0:
+            return
+        let dirty = self.dirty_nodes
+        self.dirty_nodes = {}
+        for key in dict_keys(dirty):
+            let node = dirty[key]
+            let data = node.serialize()
+            self.allocator.write_block(node.block_addr, data)
+            node.valid = true
+            node.source_hash = crc32c_native(data)
+            self._cache_node(node)
 
     proc needs_split(self, node) -> Bool:
         ## Whether a node has outgrown what a single block can hold.

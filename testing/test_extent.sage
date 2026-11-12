@@ -343,6 +343,7 @@ proc test_serialization_roundtrip():
     et1.insert_extent(1, 0, 100, 50)
     et1.insert_extent(1, 100, 300, 75)
     et1.insert_extent(1, 200, 500, 25)
+    et1.flush()
 
     # Simulate remount: create a fresh BTreeEngine reading the same allocator
     let btree_eng2 = btree.BTreeEngine(alloc, btree_eng.root_block, 2)
@@ -446,6 +447,7 @@ proc test_sequential_runs_reload():
     while i < 2048:
         et.insert_extent(1, i * BS, 100 + i, BS)
         i = i + 1
+    et.flush()
 
     let btree_eng2 = btree.BTreeEngine(alloc, btree_eng.root_block, 2)
     let et2 = extent.ExtentTree(btree_eng2)

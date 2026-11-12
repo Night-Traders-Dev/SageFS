@@ -140,6 +140,7 @@ proc main():
     let st = fs2.stat("/big.bin")
     check("file exists after remount", st["exists"], true)
     check_int("size survives the remount", st["size"], size)
+    check_int("nlink is restored on remount", st["nlink"], 1)
 
     let after = fs2.read_inode_data(ino)
     check_int("full payload length after remount", bytes_len(after), size)
@@ -187,6 +188,7 @@ proc main():
     ## write access before truncating, so this genuinely exercises the path.
     let big_ino3 = fs3.resolve_path("/big.bin")
     check("/big.bin survived the third mount", big_ino3 >= 0, true)
+    check_int("nlink still 1 after the third mount", fs3.stat("/big.bin")["nlink"], 1)
     let got3 = fs3.read_inode_data(big_ino3)
     check_int("block-mapped payload length after the third mount",
               bytes_len(got3), size)

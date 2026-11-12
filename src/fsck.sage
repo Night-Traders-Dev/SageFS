@@ -279,13 +279,13 @@ class Fsck:
         let bs: Int = self.reader._init_block_size()
         if bs <= 0:
             return
-        var referenced: Dict[Int, Bool] = {}
+        var referenced: Dict[String, Bool] = {}
         for ino in self.inodes.list_inodes():
             for ext in self.reader.extent._collect_extents(ino):
                 var k: Int = 0
                 let n: Int = int((ext.length + bs - 1) / bs)
                 while k < n:
-                    referenced[ext.block_addr + k] = true
+                    referenced[str(ext.block_addr + k)] = true
                     k = k + 1
         for segno in self.sit.get_segments_by_type("all"):
             let entry: Any = self.sit.get_entry(segno)
@@ -297,7 +297,7 @@ class Fsck:
             while off < self.sit.blocks_per_segment:
                 if entry.is_valid(off):
                     let blk: Int = self.sit.get_physical_block(segno, off)
-                    if not dict_has(referenced, blk):
+                    if not dict_has(referenced, str(blk)):
                         let iss: FsckIssue = FsckIssue(ISSUE_ORPHAN_BLOCK, SEV_WARN, blk,
                             "block in data segment " + str(segno) + " is marked valid but no extent names it")
                         if self.repair:
@@ -325,9 +325,9 @@ class Fsck:
         ## a healthy filesystem reported the root as having nlink=2 against 1
         ## observed reference, and -- because nothing ever increments a parent's
         ## nlink when a subdirectory is created -- every other directory too.
-        var refs: Dict[Int, Int] = {}
-        var subdirs: Dict[Int, Int] = {}
-        var visited: Dict[Int, Bool] = {}
+        var refs: Dict[String, Int] = {}
+        var subdirs: Dict[String, Int] = {}
+        var visited: Dict[String, Bool] = {}
         let root_ino: Int = self.sb.root_inode
         self.walk(root_ino, refs, subdirs, visited, report)
 
@@ -336,7 +336,7 @@ class Fsck:
         let all_inos: Array = self.inodes.list_inodes()
         for ino in all_inos:
             report.inodes_scanned = report.inodes_scanned + 1
-            if not dict_has(visited, ino):
+            if not dict_has(visited, str(ino)):
                 let iss: FsckIssue = FsckIssue(ISSUE_ORPHAN_INODE, SEV_WARN, ino, "inode not reachable from root")
                 if self.repair:
                     self.inodes.delete_inode(ino)
@@ -350,11 +350,11 @@ class Fsck:
             var expected: Int = 0
             if inode.is_dir():
                 expected = 2
-                if dict_has(subdirs, ino):
-                    expected = expected + subdirs[ino]
+                if dict_has(subdirs, str(ino)):
+                    expected = expected + subdirs[str(ino)]
             else:
-                if dict_has(refs, ino):
-                    expected = refs[ino]
+                if dict_has(refs, str(ino)):
+                    expected = refs[str(ino)]
             if inode.nlink != expected:
                 let iss2: FsckIssue = FsckIssue(ISSUE_LINK_COUNT, SEV_ERROR, ino, "nlink=" + str(inode.nlink) + " but expected=" + str(expected))
                 if self.repair:
@@ -362,14 +362,14 @@ class Fsck:
                     iss2.repaired = true
                 report.add(iss2)
 
-    proc walk(self, ino: Int, refs: Dict[Int, Int], subdirs: Dict[Int, Int],
-              visited: Dict[Int, Bool], report: FsckReport):
+    proc walk(self, ino: Int, refs: Dict[String, Int], subdirs: Dict[String, Int],
+              visited: Dict[String, Bool], report: FsckReport):
         ## Depth-first descent from `ino`, recording how many directory entries
         ## name each inode and how many subdirectories each directory has.
-        if dict_has(visited, ino):
+        if dict_has(visited, str(ino)):
             return                      # already descended (hard link / cycle guard)
-        visited[ino] = true
-        subdirs[ino] = 0
+        visited[str(ino)] = true
+        subdirs[str(ino)] = 0
 
         let inode: Any = self.inodes.get_inode(ino)
         if inode == nil:
@@ -392,12 +392,13 @@ class Fsck:
         if self.reader != nil:
             children = self.reader.read_dir_entries(ino)
         for entry in children:
-            if dict_has(refs, entry.ino):
-                refs[entry.ino] = refs[entry.ino] + 1
+            let entry_key: String = str(entry.ino)
+            if dict_has(refs, entry_key):
+                refs[entry_key] = refs[entry_key] + 1
             else:
-                refs[entry.ino] = 1
+                refs[entry_key] = 1
             if entry.file_type == dir_module.DT_DIR:
-                subdirs[ino] = subdirs[ino] + 1
+                subdirs[str(ino)] = subdirs[str(ino)] + 1
             self.walk(entry.ino, refs, subdirs, visited, report)
 
 

@@ -28,9 +28,9 @@
 ## every other block sharing it -- a false negative, and therefore corruption. A
 ## stale bit only ever costs a lookup that the exact table then rejects.
 ##
-## Fingerprints are FNV-1a over the block bytes. SHA-256 would be the right
-## choice for collision resistance, but it is not needed for the filter and is
-## not implemented natively yet (see checksum.sage); see docs on that.
+## Fast fingerprints are CRC32C over the block bytes. SHA-256 would be the
+## right choice for collision resistance, but it is not needed for the filter
+## and is not implemented natively yet (see checksum.sage); see docs on that.
 
 let DEDUP_BLOOM_SIZE: Int = 65536
 
@@ -53,20 +53,15 @@ let DEDUP_FP_SHA256: Int = 1
 
 let DEDUP_BLOOM_HASHES: Int = 7
 
-## FNV-1a over a fingerprint string with a seed, to get one probe index.
-## Two different seeds give two independent-enough hashes without needing a
-## cryptographic digest here.
+## One native hash of the fingerprint string, then a seed-derived probe bit.
+## Previously this walked the string seven times in the interpreter; the
+## filter only needs independent-enough probes, not seven full hashes.
 import checksum
 
 proc bloom_hash(fp: String, seed: Int) -> Int:
-    var h: Int = 2166136261 ^ seed
-    let n: Int = len(fp)
-    var i: Int = 0
-    while i < n:
-        h = (h ^ ord(fp[i])) & 0xFFFFFFFF
-        h = (h * 16777619) & 0xFFFFFFFF
-        i = i + 1
-    return h % DEDUP_BLOOM_SIZE
+    let base: Int = hash(fp) & 0xFFFFFFFF
+    let mixed: Int = ((base >> 16) | ((base & 0xFFFF) << 16)) & 0xFFFFFFFF
+    return (base + seed * (mixed | 1)) % DEDUP_BLOOM_SIZE
 
 class DedupEngine:
     proc init(self):
@@ -116,12 +111,12 @@ class DedupEngine:
         ## digest could otherwise produce the same string.
         if self.fingerprint_algo == DEDUP_FP_SHA256:
             return "sha256:" + checksum.sha256(data)
-        ## Use the runtime's native byte hash instead of walking 4096 bytes in
-        ## the interpreter. Dedup consults this on every full-block write, and
-        ## the per-byte loop was one of the largest costs on that path. The
-        ## table is in-memory only, so the digest's exact value has no on-disk
+        ## Use the native CRC32C builtin instead of walking 4096 bytes in the
+        ## interpreter. Dedup consults this on every full-block write, and the
+        ## per-byte loop was one of the largest costs on that path. The table is
+        ## in-memory only, so the digest's exact value has no on-disk
         ## compatibility requirement -- only that it is stable within a mount.
-        return "fp_" + str(hash(data))
+        return "fp_" + str(checksum.crc32c(data))
 
     proc check_inline(self, data: Bytes) -> Int:
         return self.check_fp(self.compute_fingerprint(data))
