@@ -22,6 +22,9 @@ mkdir /mnt/sagefs/dir
 ln -s a.txt /mnt/sagefs/link
 mv /mnt/sagefs/a.txt /mnt/sagefs/b.txt
 rm /mnt/sagefs/b.txt
+
+# Optional resource limits
+sudo mount -t sagefs -o size=64M,nr_inodes=4096 none /mnt/sagefs
 sudo umount /mnt/sagefs
 ```
 
@@ -33,15 +36,23 @@ sudo umount /mnt/sagefs
 
 ## Current Status
 
-- Nodev mount works; basic create/read/write/mmap/truncate, mkdir, symlink,
-  hardlink, rename, unlink, and rmdir pass an isolated-mount smoke test.
+- Nodev mount works; create/read/write/mmap/truncate, mkdir, symlink, hardlink,
+  rename, unlink, and rmdir pass isolated-mount smoke tests.
 - Module loads and unloads cleanly; `rcu_barrier()` is used before the inode
   cache is destroyed.
 - Data is held in the VFS page cache. Pages are marked unevictable and there is
-  no size limit or usage accounting, so this is not suitable as a production
-  `/tmp` replacement.
-- `statfs` reports no size (`df` shows 0), and there is no swap support.
-- Block-device support (`get_tree_bdev`), on-disk superblock/inode parsing,
-  xattrs/ACLs, `O_TMPFILE`, and `fallocate` are not implemented.
-- The in-memory driver is useful for VFS testing only; the on-disk SageFS
-  implementation remains the authoritative filesystem format.
+  no swap or reclaim support.
+- `size=` limits allocated page-cache data and `nr_inodes=` limits inode
+  allocation. Defaults are half of RAM for both; `nr_inodes=0` means unlimited.
+  `statfs`/`df` and `show_options` report the configured limits and usage.
+- Failed page allocations at the size limit are removed from the page cache, so
+  sparse reads and writes cannot bypass `size=` accounting.
+- Replacing an isolated tmpfs mount with SageFS passes (`size=`/`nr_inodes=`,
+  multi-file 16 MiB I/O, checksum verification, and restoration of the original
+  tmpfs contents after unmount).
+- This is still not suitable as a production `/tmp` replacement: there is no
+  swap/reclaim, and block-device support (`get_tree_bdev`), on-disk
+  superblock/inode parsing, xattrs/ACLs, `O_TMPFILE`, and `fallocate` are not
+  implemented.
+- The in-memory driver is useful for VFS testing and isolated tmpfs experiments;
+  the on-disk SageFS implementation remains the authoritative filesystem format.
