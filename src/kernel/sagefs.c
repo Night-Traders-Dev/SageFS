@@ -349,6 +349,7 @@ static int sagefs_statfs(struct dentry *dentry, struct kstatfs *buf)
 
 	buf->f_type = SAGEFS_MAGIC;
 	buf->f_bsize = PAGE_SIZE;
+	buf->f_frsize = PAGE_SIZE;
 	buf->f_blocks = sbi->max_blocks;
 	buf->f_bfree = used_blocks < sbi->max_blocks ? sbi->max_blocks - used_blocks : 0;
 	buf->f_bavail = buf->f_bfree;
