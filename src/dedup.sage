@@ -230,20 +230,31 @@ class DedupEngine:
             self.crc_cache_crc[idx] = self.last_crc
             self.crc_cache_addr[idx] = block_addr
         let key = self._block_key(block_addr)
+        let prior_fp = self.block_to_fp[key]
         self.block_to_fp[key] = fp
         ## Increment, not just initialise.
         ##
-        ## Registering a block once sets the count to 1; registering it *again* is
-        ## another file taking a reference to the same content, and the count has to
-        ## say so. Leaving it at 1 made every shared block look singly-referenced, so
-        ## the copy-on-write check never fired and an edit to one file overwrote the
-        ## block every other file was still reading -- silent corruption with no error
-        ## at the time. That is exactly the failure dedup must never have.
-        let refs = self.reference_counts[key]
-        if refs != nil:
-            self.reference_counts[key] = refs + 1
-        else:
-            self.reference_counts[key] = 1
+        ## A block registered once has one reference, and that count is implicit:
+        ## keeping a dictionary entry for every block made unique sequential writes
+        ## allocate and later collect one map entry per 4 KiB. The address being in
+        ## block_to_fp already means "at least one reference", so only a second
+        ## registration needs an explicit count.
+        ##
+        ## Registering a block *again* is another file taking a reference to the
+        ## same content, and the count has to say so. Leaving it at 1 made every
+        ## shared block look singly-referenced, so the copy-on-write check never
+        ## fired and an edit to one file overwrote the block every other file was
+        ## still reading -- silent corruption with no error at the time.
+        if prior_fp != nil:
+            let refs = self.reference_counts[key]
+            if refs == nil:
+                self.reference_counts[key] = 2
+            elif refs <= 0:
+                ## It had been released back to zero; registering it again is
+                ## the first reference once more, which is implicit.
+                dict_delete(self.reference_counts, key)
+            else:
+                self.reference_counts[key] = refs + 1
 
     proc remove_block(self, block_addr: Int):
         let key = self._block_key(block_addr)
@@ -299,9 +310,16 @@ class DedupEngine:
                 self.key_cache_key[idx] = key
         let refs = self.reference_counts[key]
         if refs != nil:
+            if refs <= 0:
+                dict_delete(self.reference_counts, key)
+                return 1
             let next = refs + 1
             self.reference_counts[key] = next
             return next
+        if dict_has(self.block_to_fp, key):
+            ## Registered blocks still at one reference have no explicit entry.
+            self.reference_counts[key] = 2
+            return 2
         self.reference_counts[key] = 1
         return 1
 
@@ -310,10 +328,21 @@ class DedupEngine:
         let refs = self.reference_counts[key]
         if refs != nil:
             let new_count = refs - 1
-            self.reference_counts[key] = new_count
+            if new_count <= 1 and dict_has(self.block_to_fp, key):
+                ## Back to the implicit single reference.
+                dict_delete(self.reference_counts, key)
+                return 1
             if new_count <= 0:
                 dict_delete(self.reference_counts, key)
+                return 0
+            self.reference_counts[key] = new_count
             return new_count
+        if dict_has(self.block_to_fp, key):
+            ## This was the implicit single reference. Record the zero so
+            ## ref_count() reports it, while the fingerprint remains until the
+            ## caller removes the block.
+            self.reference_counts[key] = 0
+            return 0
         return 0
 
     proc ref_count(self, block_addr: Int) -> Int:
@@ -323,6 +352,8 @@ class DedupEngine:
         let refs = self.reference_counts[key]
         if refs != nil:
             return refs
+        if dict_has(self.block_to_fp, key):
+            return 1
         return 0
 
     proc get_stats(self) -> Dict:
