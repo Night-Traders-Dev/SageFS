@@ -229,6 +229,23 @@ class VFS:
             return got
         return bytes(bs)
 
+    ## Read a contiguous span of image data in one operation. Bulk extent reads
+    ## used to allocate and copy one 4 KiB Bytes per block, even though extents
+    ## describe a contiguous physical run.
+    proc _read_span(self, blk_addr: Int, length: Int) -> Bytes:
+        if length <= 0:
+            return bytes()
+        let bs = self._init_block_size()
+        let offset = blk_addr * bs
+        if self._window_holds(offset, length):
+            let got: Bytes = bytes(length)
+            bytes_copy_range(got, 0, self.image_buf, offset, length)
+            return got
+        let got = self._read_file_at(offset, length)
+        if bytes_len(got) < length:
+            bytes_resize(got, length)
+        return got
+
     ## _write_block_to_file — Write one block straight to disk.
     proc _write_block_to_file(self, blk_addr: Int, data: Bytes):
         let bs = self._init_block_size()
@@ -2942,8 +2959,6 @@ class VFS:
         ## Sparse regions read as zeroes, which is what a hole means.
         let result: Bytes = bytes(size)
         for ext in extents:
-            ## Walk whole blocks, taking only the bytes this extent covers.
-            ##
             ## ext.length is a byte count, not a block count. This loop used to
             ## iterate ext.length times and step the *block number* by one each
             ## time, so an extent of 4096 bytes read 4096 consecutive blocks --
@@ -2955,24 +2970,45 @@ class VFS:
             var remaining = ext.length
             var blk = ext.block_addr
             var dst: Int = ext.file_offset
-            while remaining > 0:
-                if dst >= size:
-                    break
-                var take = bs
-                if remaining < take:
-                    take = remaining
-                ## Never write past the inode's size.
-                if dst + take > size:
-                    take = size - dst
-                let blk_data = self._read_block(blk, false)
-                var copy_len: Int = take
-                if copy_len > bytes_len(blk_data):
-                    copy_len = bytes_len(blk_data)
-                if copy_len > 0:
-                    bytes_copy_range(result, dst, blk_data, 0, copy_len)
-                remaining = remaining - take
-                dst = dst + take
-                blk = blk + 1
+            if self.verify_on_read:
+                ## Verification is per block: keep the block walk when it is on.
+                while remaining > 0:
+                    if dst >= size:
+                        break
+                    var take = bs
+                    if remaining < take:
+                        take = remaining
+                    ## Never write past the inode's size.
+                    if dst + take > size:
+                        take = size - dst
+                    let blk_data = self._read_block(blk, false)
+                    var copy_len: Int = take
+                    if copy_len > bytes_len(blk_data):
+                        copy_len = bytes_len(blk_data)
+                    if copy_len > 0:
+                        bytes_copy_range(result, dst, blk_data, 0, copy_len)
+                    remaining = remaining - take
+                    dst = dst + take
+                    blk = blk + 1
+            else:
+                ## An extent names a contiguous physical run. Read and copy it
+                ## in one span instead of allocating a Bytes per 4 KiB block.
+                while remaining > 0:
+                    if dst >= size:
+                        break
+                    var chunk_len: Int = remaining
+                    if dst + chunk_len > size:
+                        chunk_len = size - dst
+                    if chunk_len <= 0:
+                        break
+                    let span: Bytes = self._read_span(blk, chunk_len)
+                    var copy_len: Int = chunk_len
+                    if copy_len > bytes_len(span):
+                        copy_len = bytes_len(span)
+                    if copy_len > 0:
+                        bytes_copy_range(result, dst, span, 0, copy_len)
+                    remaining = remaining - chunk_len
+                    dst = dst + chunk_len
         return result
 
     proc read_inode_data(self, ino: Int) -> Bytes:

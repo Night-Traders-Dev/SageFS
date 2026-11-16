@@ -6,7 +6,7 @@ import btree
 ## This maps logical file offsets to contiguous physical block runs,
 ## backed by a B+ tree via BTreeEngine.
 
-let MAX_EXTENT_LEN: Int = 32768
+let MAX_EXTENT_LEN: Int = 1048576
 let EXTENT_ITEM: Int = 12
 
 class Extent:

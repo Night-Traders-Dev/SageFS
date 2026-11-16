@@ -371,9 +371,9 @@ proc test_insert_single_past_max_len():
     let btree_eng = btree.BTreeEngine(alloc, 0, 1)
     let et = extent.ExtentTree(btree_eng)
 
-    et.insert_extent(1, 0, 100, 50000)
+    et.insert_extent(1, 0, 100, extent.MAX_EXTENT_LEN + 5000)
     let e = et.lookup_extent(1, 0)
-    eq(e.length, 32768, "Capped at MAX_EXTENT_LEN")
+    eq(e.length, extent.MAX_EXTENT_LEN, "Capped at MAX_EXTENT_LEN")
 
     print "  PASS test_insert_single_past_max_len"
 
@@ -383,18 +383,20 @@ proc test_merge_up_to_max_len():
     let btree_eng = btree.BTreeEngine(alloc, 0, 1)
     let et = extent.ExtentTree(btree_eng)
 
-    ## MAX_EXTENT_LEN is 32768 bytes, or eight 4096-byte blocks.
+    ## Two half-max runs fill one extent; a third block must start its own run.
     let BS: Int = 4096
-    et.insert_extent(1, 0, 100, 4 * BS)
-    et.insert_extent(1, 4 * BS, 104, 4 * BS)
+    let max_blocks: Int = int(extent.MAX_EXTENT_LEN / BS)
+    let half_blocks: Int = int(max_blocks / 2)
+    let half_len: Int = half_blocks * BS
+    et.insert_extent(1, 0, 100, half_len)
+    et.insert_extent(1, half_len, 100 + half_blocks, half_len)
     let e = et.lookup_extent(1, 0)
-    eq(e.length, 8 * BS, "Merged within MAX")
+    eq(e.length, extent.MAX_EXTENT_LEN, "Merged up to MAX")
 
-    # Insert a third that would push past MAX: it must start its own run.
-    et.insert_extent(1, 8 * BS, 108, BS)
+    et.insert_extent(1, extent.MAX_EXTENT_LEN, 100 + max_blocks, BS)
     let e1 = et.lookup_extent(1, 0)
-    eq(e1.length, 8 * BS, "First extent capped at MAX")
-    let e2 = et.lookup_extent(1, 8 * BS)
+    eq(e1.length, extent.MAX_EXTENT_LEN, "First extent capped at MAX")
+    let e2 = et.lookup_extent(1, extent.MAX_EXTENT_LEN)
     eq(e2.length, BS, "Third extent not merged")
 
     print "  PASS test_merge_up_to_max_len"
@@ -422,17 +424,19 @@ proc test_cross_leaf_merge():
         et.insert_extent(1, i * 8192 + 4096, 1001 + i * 2, 4096)
         i = i + 1
     let after = len(et._collect_extents(1))
-    ## 800 filled blocks, max 8 blocks per extent, so exactly 100 runs.
-    eq(after, 100, "Bridging writes coalesce into maximal runs")
+    let BS: Int = 4096
+    let max_blocks: Int = int(extent.MAX_EXTENT_LEN / BS)
+    let expected_runs: Int = int((count * 2 + max_blocks - 1) / max_blocks)
+    eq(after, expected_runs, "Bridging writes coalesce into maximal runs")
     let whole = et.lookup_extent(1, 0)
-    eq(whole.length, 32768, "First run reaches MAX_EXTENT_LEN")
+    eq(whole.length, extent.MAX_EXTENT_LEN, "First run reaches MAX_EXTENT_LEN")
 
     ## Reload from the root the way a mount does. A delete that corrupts a
     ## parent pointer can still look fine through the nodes cached in memory.
     let btree_eng2 = btree.BTreeEngine(alloc, btree_eng.root_block, 2)
     let et2 = extent.ExtentTree(btree_eng2)
     let reloaded = len(et2._collect_extents(1))
-    eq(reloaded, 100, "Reloaded tree has the same extents")
+    eq(reloaded, expected_runs, "Reloaded tree has the same extents")
 
     print "  PASS test_cross_leaf_merge"
 
@@ -452,11 +456,13 @@ proc test_sequential_runs_reload():
     let btree_eng2 = btree.BTreeEngine(alloc, btree_eng.root_block, 2)
     let et2 = extent.ExtentTree(btree_eng2)
     let exts = et2._collect_extents(1)
-    eq(len(exts), 256, "Sequential writes reload as maximal runs")
+    let max_blocks: Int = int(extent.MAX_EXTENT_LEN / BS)
+    let expected_runs: Int = int(2048 / max_blocks)
+    eq(len(exts), expected_runs, "Sequential writes reload as maximal runs")
     var total: Int = 0
     var j = 0
     while j < len(exts):
-        eq(exts[j].length, 32768, "Run length is MAX_EXTENT_LEN")
+        eq(exts[j].length, extent.MAX_EXTENT_LEN, "Run length is MAX_EXTENT_LEN")
         total = total + exts[j].length
         j = j + 1
     eq(total, 2048 * BS, "Runs cover the whole file")

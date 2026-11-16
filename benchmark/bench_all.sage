@@ -77,6 +77,7 @@ proc bench_sequential_write(dev: String, blocks: Array, total: Int, ms_out: Dict
         print "  sequential write: mount failed"
         return
     let fd: Int = fs.open(path, vfs.O_CREAT | vfs.O_RDWR)
+    gc_collect()
     let start: Float = clock()
     var i = 0
     while i < total:
@@ -98,6 +99,7 @@ proc bench_sequential_read(dev: String, total: Int, ms_out: Dict):
         print "  sequential read: open failed"
         fs.unmount()
         return
+    gc_collect()
     let start: Float = clock()
     var got: Int = 0
     var i = 0
@@ -120,6 +122,7 @@ proc bench_random_write(dev: String, blocks: Array, ops: Int, ms_out: Dict):
     if created >= 0:
         fs.close(created)
     let fd: Int = fs.open("/rand_write.bin", vfs.O_RDWR)
+    gc_collect()
     let start: Float = clock()
     var i = 0
     while i < ops:
@@ -143,6 +146,7 @@ proc bench_random_read(dev: String, ops: Int, ms_out: Dict):
         print "  random read: open failed"
         fs.unmount()
         return
+    gc_collect()
     let start: Float = clock()
     var got: Int = 0
     var i = 0
@@ -163,6 +167,7 @@ proc bench_metadata(dev: String, count: Int, ms_out: Dict):
     if not fs.mount():
         print "  metadata: mount failed"
         return
+    gc_collect()
     let start: Float = clock()
     var created: Int = 0
     var i = 0
