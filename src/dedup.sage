@@ -110,7 +110,6 @@ class DedupEngine:
             push(self.key_cache_addr, -1)
             push(self.key_cache_key, "")
             ci = ci + 1
-        self.block_crc = {}
         self.last_fp = ""
         self.last_crc = -1
 
@@ -132,6 +131,11 @@ class DedupEngine:
         if self.fingerprint_algo != DEDUP_FP_FAST:
             return -1
         let crc: Int = checksum.crc32c(data) & 0xFFFFFFFF
+        ## Keep the digest for the caller. The write path checks this cache and
+        ## then registers a miss with the same fingerprint; recomputing CRC32C
+        ## walked the whole block a second time.
+        self.last_crc = crc
+        self.last_fp = "fp_" + str(crc)
         let idx: Int = crc & (DEDUP_CRC_CACHE_SIZE - 1)
         if self.crc_cache_crc[idx] == crc:
             self.hits = self.hits + 1
@@ -219,15 +223,13 @@ class DedupEngine:
         ## the second is a reference to the first, not a new one. Overwriting
         ## here made the table point at whichever block was registered last, and
         ## removing either then lost the other.
-        if not dict_has(self.fingerprints, fp):
+        if self.fingerprints[fp] == nil:
             self.fingerprints[fp] = block_addr
         if fp == self.last_fp and self.last_crc >= 0:
             let idx: Int = self.last_crc & (DEDUP_CRC_CACHE_SIZE - 1)
             self.crc_cache_crc[idx] = self.last_crc
             self.crc_cache_addr[idx] = block_addr
         let key = self._block_key(block_addr)
-        if fp == self.last_fp and self.last_crc >= 0:
-            self.block_crc[key] = self.last_crc
         self.block_to_fp[key] = fp
         ## Increment, not just initialise.
         ##
@@ -245,15 +247,17 @@ class DedupEngine:
 
     proc remove_block(self, block_addr: Int):
         let key = self._block_key(block_addr)
-        let crc = self.block_crc[key]
-        if crc != nil:
-            let idx: Int = crc & (DEDUP_CRC_CACHE_SIZE - 1)
-            if self.crc_cache_addr[idx] == block_addr:
-                self.crc_cache_crc[idx] = -1
-                self.crc_cache_addr[idx] = -1
-            dict_delete(self.block_crc, key)
         if dict_has(self.block_to_fp, key):
             let fp = self.block_to_fp[key]
+            ## The CRC is the fingerprint's suffix. Parsing it keeps the
+            ## removal path from carrying a second dictionary keyed by block
+            ## address, and add_fp() no longer pays an insertion for one.
+            if indexof(fp, "fp_") == 0:
+                let crc = tonumber(slice(fp, 3, len(fp)))
+                let idx: Int = crc & (DEDUP_CRC_CACHE_SIZE - 1)
+                if self.crc_cache_addr[idx] == block_addr:
+                    self.crc_cache_crc[idx] = -1
+                    self.crc_cache_addr[idx] = -1
             dict_delete(self.block_to_fp, key)
             dict_delete(self.reference_counts, key)
             ## Only forget the fingerprint when no surviving block shares it.

@@ -398,7 +398,7 @@ class VFS:
         else:
             self._cache_block(blk_addr, self._read_block_from_file(blk_addr))
 
-    proc _write_block(self, blk_addr: Int, data: Bytes, off_in_block: Int = 0):
+    proc _write_block(self, blk_addr: Int, data: Bytes, off_in_block: Int = 0, crc: Int = -1):
         let cache_key: String = str(blk_addr)
         let was_cached: Bool = self.block_cache != nil and dict_has(self.block_cache, cache_key)
         if was_cached:
@@ -430,9 +430,9 @@ class VFS:
             ## A full block is already assembled in `piece`; hashing it here
             ## avoids reading the block back from the image just to checksum it.
             if bytes_len(piece) == bs and off_in_block == 0:
-                self._record_csum(blk_addr, piece)
+                self._record_csum(blk_addr, piece, crc)
             else:
-                self._record_csum(blk_addr)
+                self._record_csum(blk_addr, bytes(), crc)
             if was_cached:
                 ## This path bypassed image_buf, which may still hold the old
                 ## block, so take the refreshed copy from the file itself.
@@ -457,7 +457,7 @@ class VFS:
         ## not actually hold -- and scrub would then report a mismatch on a
         ## block that was never wrong. Reading back what was really written
         ## costs one block copy and cannot disagree with the disk.
-        self._record_csum(blk_addr)
+        self._record_csum(blk_addr, bytes(), crc)
         if was_cached:
             self._recache_block(blk_addr)
 
@@ -480,7 +480,7 @@ class VFS:
         return self.csum_region_cache
 
     ## _record_csum — Store the checksum of one block. Silent no-op without a region.
-    proc _record_csum(self, blk_addr: Int, block_data: Bytes = bytes()):
+    proc _record_csum(self, blk_addr: Int, block_data: Bytes = bytes(), crc: Int = -1):
         let r = self._csum_region()
         if r == nil:
             return
@@ -488,6 +488,11 @@ class VFS:
         ## that holds it, so its own recorded checksum would be stale the moment
         ## it was stored, and every scrub would flag the region as corrupt.
         if blk_addr >= self.sb.csum_start_blk:
+            return
+        ## The dedup fingerprint is CRC32C of exactly this block. Reusing it
+        ## avoids hashing every full data block a second time just to record it.
+        if crc >= 0 and self.sb.checksum_algo == checksum.CHECKSUM_CRC32C:
+            r.set(blk_addr, crc)
             return
         r.record(blk_addr, self.sb.checksum_algo, block_data)
 
@@ -2202,6 +2207,9 @@ class VFS:
                 ## are already in that block.
                 var dedup_fp: String = ""
                 var dedup_checked = false
+                ## CRC32C of a full chunk, when the dedup check just computed it.
+                ## The checksum region stores this same digest for CRC32C volumes.
+                var chunk_crc: Int = -1
                 ## The source used for the dedup hash. For the common single-
                 ## block write this is the caller's buffer, so no 4 KiB copy is
                 ## made just to fingerprint bytes that a dedup hit never writes.
@@ -2219,9 +2227,16 @@ class VFS:
                     ## exact table (the cache is direct-mapped and evicts).
                     var existing_addr: Int = dedup_engine.check_block(fingerprint_src)
                     if existing_addr < 0:
-                        dedup_fp = dedup_engine.compute_fingerprint(fingerprint_src)
+                        ## check_block() already hashed these exact bytes; reuse
+                        ## that fingerprint instead of walking the block again.
+                        if dedup_engine.fingerprint_algo == dedup_module.DEDUP_FP_FAST:
+                            dedup_fp = dedup_engine.last_fp
+                        else:
+                            dedup_fp = dedup_engine.compute_fingerprint(fingerprint_src)
                         existing_addr = dedup_engine.check_fp(dedup_fp)
                     dedup_checked = true
+                    if chunk_len == bs and dedup_engine.fingerprint_algo == dedup_module.DEDUP_FP_FAST:
+                        chunk_crc = dedup_engine.last_crc
                     if existing_addr >= 0:
                         phys_blk = existing_addr
                         mapped_dedup_new = true
@@ -2294,6 +2309,8 @@ class VFS:
                     ## the same fingerprint, and hashing a block walks all 4096
                     ## bytes in the interpreter.
                     let chunk_fp: String = dedup_engine.compute_fingerprint(chunk)
+                    if dedup_engine.fingerprint_algo == dedup_module.DEDUP_FP_FAST:
+                        chunk_crc = dedup_engine.last_crc
                     let existing_addr = dedup_engine.check_fp(chunk_fp)
                     if existing_addr >= 0 and existing_addr != phys_blk:
                         ## This allocation was made to hold content that turns out
@@ -2315,7 +2332,7 @@ class VFS:
                         dedup_engine.add_fp(chunk_fp, phys_blk)
 
                 if not dedup_hit:
-                    self._write_block(phys_blk, chunk, chunk_off)
+                    self._write_block(phys_blk, chunk, chunk_off, chunk_crc)
                 ## Copy-on-write first, and this ordering is load-bearing. A
                 ## copy-on-write is also a fresh allocation, so testing allocated_new
                 ## first recorded the extent with this chunk's length: a 64-byte
