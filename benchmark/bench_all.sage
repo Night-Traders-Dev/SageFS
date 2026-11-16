@@ -5,7 +5,7 @@
 ## real image with mkfs and drives the same VFS API the FUSE bridge uses.
 ##
 ## Usage:
-##   sage-c --runtime bytecode -I src benchmark/bench_all.sage [seq_mb] [rand_ops] [meta_ops]
+##   sage-c --runtime bytecode -I src benchmark/bench_all.sage [seq_mb] [rand_ops] [meta_ops] [unique]
 ##
 ## Defaults are deliberately small: the bytecode VM, not the disk, is the
 ## bottleneck. Raise the sizes when measuring the compiled runtime. The image is
@@ -37,15 +37,30 @@ proc rate_ops_s(ops: Int, ms: Float) -> String:
 
 ## 64 distinct blocks, cycled. The same block repeated 8 MiB would dedup to one
 ## physical block and measure the sharing path instead of allocation.
-proc make_blocks(count: Int, block_size: Int) -> Array:
+proc make_blocks(count: Int, block_size: Int, unique: Bool = false) -> Array:
     var out: Array = []
+    ## Build the repeated body once. Filling 4096 bytes for every unique block
+    ## was 67 million interpreted bytes_set() calls for a 64 MiB image, which
+    ## made benchmark setup dominate a perf profile of the filesystem itself.
+    let template: Bytes = bytes(block_size)
+    var t = 0
+    while t < block_size:
+        bytes_set(template, t, (t * 13) & 0xFF)
+        t = t + 1
     var i = 0
     while i < count:
         let b: Bytes = bytes(block_size)
-        var j = 0
-        while j < block_size:
-            bytes_set(b, j, (i * 37 + j * 13) & 0xFF)
-            j = j + 1
+        if unique:
+            bytes_copy_range(b, 0, template, 0, block_size)
+            var j = 0
+            while j < 4:
+                bytes_set(b, j, (i >> (j * 8)) & 0xFF)
+                j = j + 1
+        else:
+            var j = 0
+            while j < block_size:
+                bytes_set(b, j, (i * 37 + j * 13) & 0xFF)
+                j = j + 1
         push(out, b)
         i = i + 1
     return out
@@ -187,22 +202,35 @@ proc main(args: Array):
         rand_ops = tonumber(args[1])
     if len(args) >= 3:
         meta_ops = tonumber(args[2])
+    var unique_data = false
+    if len(args) >= 4 and args[3] == "unique":
+        unique_data = true
     var size_mb: Int = seq_mb * 2
+    if unique_data:
+        size_mb = seq_mb * 4
     if size_mb < 64:
         size_mb = 64
     let total: Int = (seq_mb * 1024 * 1024) / 4096
-    print "SageFS benchmark: image=" + str(size_mb) + " MB, sequential=" + str(total) + " blocks, random=" + str(rand_ops) + " ops, metadata=" + str(meta_ops) + " files"
+    var data_mode: String = "shared"
+    if unique_data:
+        data_mode = "unique"
+    print "SageFS benchmark: image=" + str(size_mb) + " MB, sequential=" + str(total) + " blocks, random=" + str(rand_ops) + " ops, metadata=" + str(meta_ops) + " files, data=" + data_mode
     var metrics: Dict = {}
     let blocks: Array = make_blocks(64, 4096)
+    var seq_blocks: Array = blocks
+    var rand_blocks: Array = blocks
+    if unique_data:
+        seq_blocks = make_blocks(total, 4096, true)
+        rand_blocks = make_blocks(rand_ops, 4096, true)
 
     let seq_dev: String = "/tmp/sagefs_bench_all.img"
     format_image(seq_dev, size_mb)
-    bench_sequential_write(seq_dev, blocks, total, metrics)
+    bench_sequential_write(seq_dev, seq_blocks, total, metrics)
     bench_sequential_read(seq_dev, total, metrics)
 
     let rand_dev: String = "/tmp/sagefs_bench_rand.img"
     format_image(rand_dev, size_mb)
-    bench_random_write(rand_dev, blocks, rand_ops, metrics)
+    bench_random_write(rand_dev, rand_blocks, rand_ops, metrics)
     bench_random_read(rand_dev, rand_ops, metrics)
 
     let meta_dev: String = "/tmp/sagefs_bench_meta.img"

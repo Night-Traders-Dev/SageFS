@@ -148,6 +148,9 @@ class SITEntry:
         self.mtime = 0
         self.age = 0
         self.blocks_per_segment = blocks_per_segment
+        ## Cursor for the next free-block search. A full segment scan on every
+        ## 4 KiB allocation made sequential writes quadratic in segment size.
+        self.next_free = 0
 
         # Initialize the validity bitmap — all blocks start as free (0).
         # Using an array of ints for per-block O(1) access.
@@ -190,6 +193,8 @@ class SITEntry:
         if self.valid_bitmap[block_offset] == 1:
             self.valid_bitmap[block_offset] = 0
             self.valid_blocks = self.valid_blocks - 1
+            if block_offset < self.next_free:
+                self.next_free = block_offset
 
     ## Check whether a specific block in this segment contains valid data.
     ##
@@ -235,12 +240,26 @@ class SITEntry:
     ##   Block offset (0 to BLOCKS_PER_SEGMENT-1) of the first free block,
     ##   or -1 if the segment is completely full.
     proc find_free_block(self) -> Int:
-        # Linear scan — acceptable for 512-entry bitmap.
-        # In a production kernel module this would use __builtin_ctz on
-        # packed 64-bit words for O(1) per-word scanning.
-        for i in range(self.blocks_per_segment):
+        ## Search from the last allocation instead of rescanning the prefix of
+        ## the segment on every call. The cursor is only a hint: a segment that
+        ## has had blocks invalidated can still have free blocks behind it, so
+        ## wrap once before reporting full.
+        let bps: Int = self.blocks_per_segment
+        var i: Int = self.next_free
+        if i < 0 or i >= bps:
+            i = 0
+        let start: Int = i
+        while i < bps:
             if self.valid_bitmap[i] == 0:
+                self.next_free = i + 1
                 return i
+            i = i + 1
+        i = 0
+        while i < start:
+            if self.valid_bitmap[i] == 0:
+                self.next_free = i + 1
+                return i
+            i = i + 1
         return -1
 
     ## Serialize this SIT entry to a binary buffer for on-disk storage.
@@ -776,6 +795,7 @@ class SegmentManager:
         for i in range(self.blocks_per_segment):
             entry.valid_bitmap[i] = 0
         entry.valid_blocks = 0
+        entry.next_free = 0
 
         # Reset metadata
         entry.mtime = 0

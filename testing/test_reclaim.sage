@@ -90,14 +90,14 @@ let base: Int = used_blocks(fs)
 write_file(fs, "/t.bin", blocks_of(12288, 3))
 check("three blocks are live after the write", used_blocks(fs), base + 3)
 let t_blocks: Array = fs.extent._collect_extents(fs.resolve_path("/t.bin"))
-check("each data block has a nid in the NAT", fs.nat.lookup_nid(t_blocks[0].block_addr) >= 0, true)
-let nids_before: Int = fs.nat.stats()["free_nids_count"]
+## File data is located through extents, which name physical blocks. A NAT
+## entry per data block is unnecessary indirection and allocated on every 4 KiB
+## write; NAT is reserved for node blocks.
+check("data blocks are addressed physically, without NAT entries",
+      fs.nat.lookup_nid(t_blocks[0].block_addr), -1)
 check("truncate to zero", fs.truncate("/t.bin", 0), true)
 check("and they are all free again", used_blocks(fs), base)
 check("the inode still exists with size 0", fs.stat("/t.bin")["size"], 0)
-check("the nid behind a freed block went back to the pool",
-      fs.nat.lookup_nid(t_blocks[0].block_addr), -1)
-check("which grows the free-nid pool", fs.nat.stats()["free_nids_count"] > nids_before, true)
 
 ## ---- unlink returns the blocks ----
 write_file(fs, "/u.bin", blocks_of(8192, 11))
@@ -319,8 +319,8 @@ fex.segment.invalidate_block(dead_seg, 0)
 check("and now has exactly one", fex.segment.get_entry(dead_seg).valid_blocks,
       fex.segment.blocks_per_segment - 1)
 
-let alloc: Dict = fex._alloc_block_addr("warm")
-check("the write gets a block", alloc != nil, true)
+let alloc: Int = fex._alloc_data_block("warm")
+check("the write gets a block", alloc >= 0, true)
 check("foreground GC ran once", fex.gc.foreground_runs, 1)
 check("and freed the dead segment", fex.gc.segments_freed, 1)
 check("the file that was already there is intact",

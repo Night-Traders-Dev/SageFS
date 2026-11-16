@@ -53,15 +53,29 @@ let DEDUP_FP_SHA256: Int = 1
 
 let DEDUP_BLOOM_HASHES: Int = 7
 
+## Direct-mapped cache of CRC32C -> canonical block address. Sequential
+## writes tend to repeat a small working set of blocks, and confirming a hit
+## through the String fingerprint table costs an allocation per 4 KiB block.
+## A full 32-bit CRC is compared, so this has exactly the collision profile of
+## the fingerprint table it short-circuits.
+let DEDUP_CRC_CACHE_SIZE: Int = 8192
+
+## Direct-mapped cache of block address -> str(block address). The same
+## working set is touched repeatedly, and the key is already required for the
+## reference-count and fingerprint tables.
+let DEDUP_KEY_CACHE_SIZE: Int = 4096
+
 ## One native hash of the fingerprint string, then a seed-derived probe bit.
 ## Previously this walked the string seven times in the interpreter; the
 ## filter only needs independent-enough probes, not seven full hashes.
 import checksum
 
-proc bloom_hash(fp: String, seed: Int) -> Int:
-    let base: Int = hash(fp) & 0xFFFFFFFF
+proc bloom_hash_base(base: Int, seed: Int) -> Int:
     let mixed: Int = ((base >> 16) | ((base & 0xFFFF) << 16)) & 0xFFFFFFFF
     return (base + seed * (mixed | 1)) % DEDUP_BLOOM_SIZE
+
+proc bloom_hash(fp: String, seed: Int) -> Int:
+    return bloom_hash_base(hash(fp) & 0xFFFFFFFF, seed)
 
 class DedupEngine:
     proc init(self):
@@ -77,12 +91,60 @@ class DedupEngine:
         ## See DEDUP_FP_*. Namespaced into the fingerprint string so a table can
         ## hold both kinds at once without a fast hash colliding with a digest.
         self.fingerprint_algo = DEDUP_FP_FAST
+        ## CRC fast path and a small block-key cache. The cache stores the exact
+        ## strings used in block_to_fp/reference_counts, so inc_ref() and friends
+        ## do not stringify the same hot block addresses again. It is direct-
+        ## mapped rather than an address-indexed array: a sparse write at a high
+        ## physical block must not allocate a huge dense table.
+        self.crc_cache_crc = []
+        self.crc_cache_addr = []
+        var ci: Int = 0
+        while ci < DEDUP_CRC_CACHE_SIZE:
+            push(self.crc_cache_crc, -1)
+            push(self.crc_cache_addr, -1)
+            ci = ci + 1
+        self.key_cache_addr = []
+        self.key_cache_key = []
+        ci = 0
+        while ci < DEDUP_KEY_CACHE_SIZE:
+            push(self.key_cache_addr, -1)
+            push(self.key_cache_key, "")
+            ci = ci + 1
+        self.block_crc = {}
+        self.last_fp = ""
+        self.last_crc = -1
+
+    proc _block_key(self, block_addr: Int) -> String:
+        if block_addr < 0:
+            return str(block_addr)
+        let idx: Int = block_addr & (DEDUP_KEY_CACHE_SIZE - 1)
+        if self.key_cache_addr[idx] == block_addr:
+            return self.key_cache_key[idx]
+        let key: String = str(block_addr)
+        self.key_cache_addr[idx] = block_addr
+        self.key_cache_key[idx] = key
+        return key
+
+    ## Fast path for the common case: the block's CRC32C is already mapped.
+    ## Returns the canonical physical block, or -1 when the caller should fall
+    ## back to the bloom filter and exact fingerprint table.
+    proc check_block(self, data: Bytes) -> Int:
+        if self.fingerprint_algo != DEDUP_FP_FAST:
+            return -1
+        let crc: Int = checksum.crc32c(data) & 0xFFFFFFFF
+        let idx: Int = crc & (DEDUP_CRC_CACHE_SIZE - 1)
+        if self.crc_cache_crc[idx] == crc:
+            self.hits = self.hits + 1
+            self.total_deduped = self.total_deduped + 1
+            return self.crc_cache_addr[idx]
+        return -1
 
     proc bloom_test(self, fp: String) -> Bool:
         ## True means "possibly present". False means definitely absent.
+        let base: Int = hash(fp) & 0xFFFFFFFF
         var k: Int = 0
         while k < DEDUP_BLOOM_HASHES:
-            let bit: Int = bloom_hash(fp, k)
+            let bit: Int = bloom_hash_base(base, k)
             let byte_idx: Int = bit / 8
             let mask: Int = 1 << (bit % 8)
             if (self.bloom_filter[byte_idx] & mask) == 0:
@@ -91,10 +153,11 @@ class DedupEngine:
         return true
 
     proc bloom_add(self, fp: String):
+        let base: Int = hash(fp) & 0xFFFFFFFF
         var k: Int = 0
         var newly: Int = 0
         while k < DEDUP_BLOOM_HASHES:
-            let bit: Int = bloom_hash(fp, k)
+            let bit: Int = bloom_hash_base(base, k)
             let byte_idx: Int = bit / 8
             let mask: Int = 1 << (bit % 8)
             if (self.bloom_filter[byte_idx] & mask) == 0:
@@ -110,13 +173,18 @@ class DedupEngine:
         ## be confused in one table: a 32-bit polynomial hash and a truncated
         ## digest could otherwise produce the same string.
         if self.fingerprint_algo == DEDUP_FP_SHA256:
+            self.last_fp = ""
+            self.last_crc = -1
             return "sha256:" + checksum.sha256(data)
         ## Use the native CRC32C builtin instead of walking 4096 bytes in the
         ## interpreter. Dedup consults this on every full-block write, and the
         ## per-byte loop was one of the largest costs on that path. The table is
         ## in-memory only, so the digest's exact value has no on-disk
         ## compatibility requirement -- only that it is stable within a mount.
-        return "fp_" + str(checksum.crc32c(data))
+        let crc: Int = checksum.crc32c(data) & 0xFFFFFFFF
+        self.last_crc = crc
+        self.last_fp = "fp_" + str(crc)
+        return self.last_fp
 
     proc check_inline(self, data: Bytes) -> Int:
         return self.check_fp(self.compute_fingerprint(data))
@@ -131,10 +199,11 @@ class DedupEngine:
             self.misses = self.misses + 1
             return -1
         ## The filter said "possibly present". Only the exact table decides.
-        if dict_has(self.fingerprints, fp):
+        let addr = self.fingerprints[fp]
+        if addr != nil:
             self.hits = self.hits + 1
             self.total_deduped = self.total_deduped + 1
-            return self.fingerprints[fp]
+            return addr
         self.misses = self.misses + 1
         return -1
 
@@ -152,7 +221,13 @@ class DedupEngine:
         ## removing either then lost the other.
         if not dict_has(self.fingerprints, fp):
             self.fingerprints[fp] = block_addr
-        let key = str(block_addr)
+        if fp == self.last_fp and self.last_crc >= 0:
+            let idx: Int = self.last_crc & (DEDUP_CRC_CACHE_SIZE - 1)
+            self.crc_cache_crc[idx] = self.last_crc
+            self.crc_cache_addr[idx] = block_addr
+        let key = self._block_key(block_addr)
+        if fp == self.last_fp and self.last_crc >= 0:
+            self.block_crc[key] = self.last_crc
         self.block_to_fp[key] = fp
         ## Increment, not just initialise.
         ##
@@ -162,13 +237,21 @@ class DedupEngine:
         ## the copy-on-write check never fired and an edit to one file overwrote the
         ## block every other file was still reading -- silent corruption with no error
         ## at the time. That is exactly the failure dedup must never have.
-        if dict_has(self.reference_counts, key):
-            self.reference_counts[key] = self.reference_counts[key] + 1
+        let refs = self.reference_counts[key]
+        if refs != nil:
+            self.reference_counts[key] = refs + 1
         else:
             self.reference_counts[key] = 1
 
     proc remove_block(self, block_addr: Int):
-        let key = str(block_addr)
+        let key = self._block_key(block_addr)
+        let crc = self.block_crc[key]
+        if crc != nil:
+            let idx: Int = crc & (DEDUP_CRC_CACHE_SIZE - 1)
+            if self.crc_cache_addr[idx] == block_addr:
+                self.crc_cache_crc[idx] = -1
+                self.crc_cache_addr[idx] = -1
+            dict_delete(self.block_crc, key)
         if dict_has(self.block_to_fp, key):
             let fp = self.block_to_fp[key]
             dict_delete(self.block_to_fp, key)
@@ -197,17 +280,32 @@ class DedupEngine:
 
 
     proc inc_ref(self, block_addr: Int) -> Int:
-        let key = str(block_addr)
-        if dict_has(self.reference_counts, key):
-            self.reference_counts[key] = self.reference_counts[key] + 1
-            return self.reference_counts[key]
+        ## Inline _block_key(): this runs once per deduplicated block on the
+        ## sequential-write path, and a method dispatch per 4 KiB is measurable.
+        var key: String = ""
+        if block_addr < 0:
+            key = str(block_addr)
+        else:
+            let idx: Int = block_addr & (DEDUP_KEY_CACHE_SIZE - 1)
+            if self.key_cache_addr[idx] == block_addr:
+                key = self.key_cache_key[idx]
+            else:
+                key = str(block_addr)
+                self.key_cache_addr[idx] = block_addr
+                self.key_cache_key[idx] = key
+        let refs = self.reference_counts[key]
+        if refs != nil:
+            let next = refs + 1
+            self.reference_counts[key] = next
+            return next
         self.reference_counts[key] = 1
         return 1
 
     proc dec_ref(self, block_addr: Int) -> Int:
-        let key = str(block_addr)
-        if dict_has(self.reference_counts, key):
-            let new_count = self.reference_counts[key] - 1
+        let key = self._block_key(block_addr)
+        let refs = self.reference_counts[key]
+        if refs != nil:
+            let new_count = refs - 1
             self.reference_counts[key] = new_count
             if new_count <= 0:
                 dict_delete(self.reference_counts, key)
@@ -215,9 +313,12 @@ class DedupEngine:
         return 0
 
     proc ref_count(self, block_addr: Int) -> Int:
-        let key = str(block_addr)
-        if dict_has(self.reference_counts, key):
-            return self.reference_counts[key]
+        if block_addr < 0:
+            return 0
+        let key: String = self._block_key(block_addr)
+        let refs = self.reference_counts[key]
+        if refs != nil:
+            return refs
         return 0
 
     proc get_stats(self) -> Dict:

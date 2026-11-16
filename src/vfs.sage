@@ -100,8 +100,6 @@ class VFS:
         ## checksumming but is still not free.
         self.verify_on_read = false
         self.csum_errors = 0
-        ## nid of the block _cow_block last allocated, so its caller can release it.
-        self._cow_nid = -1
         self.csum_last_bad = -1
         self.csum_last_reported = -1
         self.fds = []
@@ -109,6 +107,10 @@ class VFS:
         self.image_buf = bytes()
         self.blocks_growable = false
         self.ino_path_cache = {}
+        ## Last content-cache key. _invalidate_content() runs on every write,
+        ## and str(ino) allocates; sequential writes reuse the same inode.
+        self._content_key_ino = -1
+        self._content_key = ""
 
         self.segment = seg_mgr
         self.allocator = allocator
@@ -250,28 +252,28 @@ class VFS:
     ## the same content all see the new bytes, with no error anywhere. The copy is
     ## made before any byte is written, so the other holders keep the original.
     ##
-    ## The nid of the new block is left in _cow_nid so the caller can release it if
-    ## it turns out not to be needed.
     proc _cow_block(self, blk_addr: Int) -> Int:
-        self._cow_nid = -1
         if not self._is_shared(blk_addr):
             return blk_addr
         let contents = self._read_block(blk_addr)
-        let alloc_info = self._alloc_block_addr("warm")
-        if alloc_info == nil:
+        let fresh = self._alloc_data_block("warm")
+        if fresh < 0:
             ## Could not allocate. Returning the shared block would corrupt every
             ## other holder, so refuse the write instead.
             return -1
-        self._cow_nid = alloc_info["nid"]
-        let fresh = alloc_info["physical_blk"]
         self._write_block(fresh, contents)
         ## This file now owns the copy alone. The original's count drops by one --
         ## this file's reference to it -- and stays as it is for the other holders.
         ## When it drops to zero nothing maps the old block any more, and leaving
         ## it allocated leaked one block per copy-on-write.
         let remaining: Int = self.dedup.dec_ref(blk_addr)
-        if remaining <= 0 and self.allocator != nil:
-            self.allocator.free_physical_block(blk_addr)
+        if remaining <= 0:
+            ## The old block is about to disappear. Drop its fingerprint and
+            ## CRC-cache entry first, or a later write of the same content would
+            ## dedup onto a freed block.
+            self.dedup.remove_block(blk_addr)
+            if self.allocator != nil:
+                self.allocator.free_physical_block(blk_addr)
         self.dedup.add_fingerprint(contents, fresh)
         return fresh
 
@@ -289,16 +291,17 @@ class VFS:
                 dict_delete(self.block_cache, dict_keys(self.block_cache)[0])
         self.block_cache[key] = data
 
-    proc _read_block(self, blk_addr: Int) -> Bytes:
+    proc _read_block(self, blk_addr: Int, cache: Bool = true) -> Bytes:
         let key: String = str(blk_addr)
-        if self.block_cache != nil and dict_has(self.block_cache, key):
+        if cache and self.block_cache != nil and dict_has(self.block_cache, key):
             return self.block_cache[key]
         let bs = self._init_block_size()
         let offset = blk_addr * bs
         var result: Bytes = bytes()
         if not self._window_holds(offset, bs):
             result = self._read_block_from_file(blk_addr)
-            self._cache_block(blk_addr, result)
+            if cache:
+                self._cache_block(blk_addr, result)
             return result
         let needed = offset + bs
         self._ensure_image_size(needed)
@@ -324,20 +327,24 @@ class VFS:
         ## and for volumes with no region, so it costs nothing where there is
         ## nothing to check.
         if not self.verify_on_read:
-            self._cache_block(blk_addr, result)
+            if cache:
+                self._cache_block(blk_addr, result)
             return result
         let r = self._csum_region()
         if r == nil:
-            self._cache_block(blk_addr, result)
+            if cache:
+                self._cache_block(blk_addr, result)
             return result
         if blk_addr >= self.sb.csum_start_blk:
             ## Never verify the region against its own entries.
-            self._cache_block(blk_addr, result)
+            if cache:
+                self._cache_block(blk_addr, result)
             return result
         let expected: Int = r.get(blk_addr)
         if expected == 0:
             ## Untracked: nothing to compare against. Not an error.
-            self._cache_block(blk_addr, result)
+            if cache:
+                self._cache_block(blk_addr, result)
             return result
         let actual: Int = checksum_block(result, self.sb.checksum_algo)
         if actual != expected:
@@ -349,7 +356,8 @@ class VFS:
                 self.csum_last_reported = blk_addr
                 let msg: String = "VFS: checksum mismatch reading block " + str(blk_addr) + " (computed=" + str(actual) + " expected=" + str(expected) + ")"
                 print msg
-        self._cache_block(blk_addr, result)
+        if cache:
+            self._cache_block(blk_addr, result)
         return result
 
     ## csum_error_count — Number of blocks that failed verification this mount.
@@ -466,27 +474,17 @@ class VFS:
             return
         r.record(blk_addr, self.sb.checksum_algo, block_data)
 
-    proc _alloc_block_addr(self, temperature: String) -> Dict:
-        var result = self.allocator.allocate_data_block(temperature)
-        ## Out of space on a log-structured volume is not necessarily out of
-        ## space: segments with dead blocks can be reclaimed. Foreground GC runs
-        ## here, where the failure happened, and the allocation is retried once.
-        ## The collector allocates through the allocator directly, not through
-        ## this method, so it cannot re-enter; the flag is a second guard.
-        if not result.is_success() and self.gc != nil and not self._gc_retrying:
+    ## Allocate a file-data block. Extents record physical addresses, so data
+    ## blocks do not need a NAT entry; avoid allocating one per 4 KiB write.
+    proc _alloc_data_block(self, temperature: String) -> Int:
+        var blk: Int = self.allocator.allocate_data_physical(temperature)
+        if blk < 0 and self.gc != nil and not self._gc_retrying:
             self._gc_retrying = true
             let reclaimed: Bool = self.gc.run_foreground()
             self._gc_retrying = false
             if reclaimed:
-                result = self.allocator.allocate_data_block(temperature)
-        if not result.is_success():
-            return nil
-        let info = {}
-        info["nid"] = result.nid
-        info["physical_blk"] = result.physical_blk
-        info["segno"] = result.segno
-        info["block_offset"] = result.block_offset
-        return info
+                blk = self.allocator.allocate_data_physical(temperature)
+        return blk
 
     proc _alloc_node_block_addr(self, temperature: String) -> Dict:
         let result = self.allocator.allocate_node_block(temperature)
@@ -717,7 +715,14 @@ class VFS:
         ## it made the last few segments cover blocks that are past the end of
         ## the volume.
         let total_segs = int((total_blks - main_start) / seg_sz)
-        let nat_blocks = 64
+        ## The NAT occupies everything between nat_start and sit_start. Mount
+        ## used to hardcode 64 blocks, so a volume whose layout reserved more
+        ## could only ever allocate 64 * 256 nids -- a 512 MiB image exhausted
+        ## the NAT about a quarter of the way through a unique-data write and
+        ## then failed to persist the inode updates on unmount.
+        var nat_blocks: Int = 64
+        if nat_start > 0 and sit_start > nat_start:
+            nat_blocks = sit_start - nat_start
         let total_nat_blocks_val = nat_blocks
 
         if self.segment == nil:
@@ -1983,11 +1988,10 @@ class VFS:
             var chunk_len: Int = bs
             if total - placed < bs:
                 chunk_len = total - placed
-            let alloc_info = self._alloc_block_addr("warm")
-            if alloc_info == nil:
+            let phys_blk: Int = self._alloc_data_block("warm")
+            if phys_blk < 0:
                 ok = false
                 break
-            let phys_blk: Int = alloc_info["physical_blk"]
             var chunk: Bytes = bytes(chunk_len)
             var c: Int = 0
             while c < chunk_len:
@@ -2010,9 +2014,20 @@ class VFS:
         let f: FileDescriptor = self.fds[fd]
         if (f.flags & O_ACCMODE) == O_RDONLY:
             return -1
-        let inode_obj = self.inode.get_inode(f.ino)
+        let fd_ino: Int = f.ino
+        var fd_pos: Int = f.pos
+        let bs: Int = self._init_block_size()
+        ## Cache the hot collaborators as locals. Every attribute access in
+        ## this loop is a dictionary lookup in the compiled runtime, and the
+        ## sequential-write path touches these many times per 4 KiB block.
+        let dedup_engine = self.dedup
+        let extent_tree = self.extent
+        let inode_mgr = self.inode
+        let inode_obj = inode_mgr.get_inode(fd_ino)
         if inode_obj == nil:
             return -1
+        let inode_key: String = inode_mgr._last_key
+        let original_size: Int = inode_obj.size
         let written: Int = bytes_len(data)
         if written == 0:
             return 0
@@ -2021,10 +2036,10 @@ class VFS:
         ## this only at open() would still overwrite if anything else grew the file
         ## in between.
         if (f.flags & O_APPEND) != 0:
-            let append_inode = self.inode.get_inode(f.ino)
+            let append_inode = inode_mgr.get_inode(fd_ino)
             if append_inode != nil:
-                f.pos = append_inode.size
-        let new_size = f.pos + written
+                fd_pos = append_inode.size
+        let new_size = fd_pos + written
         ## Storage class is decided by the file's current state, not by the size of
         ## this particular write.
         ##
@@ -2037,9 +2052,6 @@ class VFS:
         ##
         ## A file that already has extents stays block-mapped; a file with no
         ## extents yet may still become inline if it is small.
-        var has_extents = false
-        if self.extent != nil:
-            has_extents = self.extent.has_extents(f.ino)
         ## Inline payloads are hex, so N bytes occupy 2N characters and
         ## INLINE_DATA_MAX bounds N at half that. Testing the byte count instead
         ## meant set_inline_data() refused anything past 3400 bytes -- and its
@@ -2050,6 +2062,13 @@ class VFS:
         ## Compression only shrinks it, so sizing on the plain length is the
         ## conservative choice: a file that fits uncompressed still fits compressed.
         let fits_inline: Bool = (new_size * 2) <= inode_module.INLINE_DATA_MAX
+        ## has_extents() only matters when the inline/block decision can go
+        ## either way. A write too large to be inline on a file that is already
+        ## block-mapped cannot take the inline path, so skip the lookup entirely
+        ## on the large sequential-write path.
+        var has_extents = false
+        if extent_tree != nil and (fits_inline or inode_obj.is_inline()):
+            has_extents = extent_tree.has_extents(fd_ino)
         ## A file that already has extents stays block-mapped: its bytes live in
         ## blocks, and routing it through the inline path would mean reassembling
         ## the whole file only to re-encode it.
@@ -2072,14 +2091,14 @@ class VFS:
             ## string. Writing [65,0,66,67] reported 4 written and read back 3.
             var merged: Bytes = bytes(new_size)
             var i = 0
-            while i < f.pos and i < bytes_len(current):
+            while i < fd_pos and i < bytes_len(current):
                 bytes_set(merged, i, bytes_get(current, i))
                 i = i + 1
             ## Bytes beyond the old end stay zero, which is what the chr(0) padding
             ## loop was trying to express.
             i = 0
             while i < written:
-                bytes_set(merged, f.pos + i, bytes_get(data, i))
+                bytes_set(merged, fd_pos + i, bytes_get(data, i))
                 i = i + 1
             ## Compress before storing. `merged` is the plain byte content.
             let stored: Bytes = self._maybe_compress_inline(inode_obj, merged)
@@ -2091,11 +2110,11 @@ class VFS:
             ## size is a byte count. set_inline_data() assigns len(data), which is
             ## twice the truth for hex.
             inode_obj.size = new_size
-            self._invalidate_content(f.ino)
+            self._invalidate_content(fd_ino)
         else:
             if inode_obj.is_inline() and not has_extents:
                 if not self._migrate_inline_to_blocks(
-                        f.ino, inode_obj, self._hex_to_bytes(inode_obj.get_inline_data())):
+                        fd_ino, inode_obj, self._hex_to_bytes(inode_obj.get_inline_data())):
                     return -1
             ## Spread the write across as many blocks as it needs.
             ##
@@ -2106,7 +2125,6 @@ class VFS:
             ## count as written, and the inode's size was set to the full length.
             ## Nothing reported an error: the data was simply gone, and a
             ## subsequent read returned a short file.
-            let bs = self._init_block_size()
             var placed = 0
             var failed = false
             while placed < written:
@@ -2127,13 +2145,12 @@ class VFS:
                 ## chunk is written into the block that already holds those bytes.
                 ## A block is only allocated when the write extends past the last
                 ## mapped byte.
-                let target_off = f.pos + placed
+                let target_off = fd_pos + placed
                 var phys_blk = -1
                 var allocated_new = false
                 ## The nid behind phys_blk, so an allocation that turns out to be
                 ## unnecessary -- dedup found the content already stored -- can be
                 ## handed back instead of leaked.
-                var alloc_nid = -1
                 ## Set when phys_blk moved to a different block than the extent
                 ## named, which is what makes the extent need rewriting.
                 var wrote_cow = false
@@ -2146,8 +2163,8 @@ class VFS:
                 ## the tree walk here removes one full B-tree traversal from
                 ## every append, which is the sequential-write case.
                 var existing = nil
-                if target_off < inode_obj.size:
-                    existing = self.extent.lookup_extent(f.ino, target_off)
+                if target_off < original_size:
+                    existing = extent_tree.lookup_extent(fd_ino, target_off)
                 if existing != nil:
                     ## Which block inside that extent does this offset land in?
                     let off_in_ext = target_off - existing.file_offset
@@ -2157,8 +2174,6 @@ class VFS:
                     let room = bs - (off_in_ext % bs)
                     if room < chunk_len:
                         chunk_len = room
-                let chunk: Bytes = bytes(chunk_len)
-                bytes_copy_range(chunk, 0, data, placed, chunk_len)
                 ## Where in the block this chunk belongs, not always the start.
                 var chunk_off: Int = 0
                 if existing != nil:
@@ -2170,27 +2185,41 @@ class VFS:
                 ## are already in that block.
                 var dedup_fp: String = ""
                 var dedup_checked = false
+                ## The source used for the dedup hash. For the common single-
+                ## block write this is the caller's buffer, so no 4 KiB copy is
+                ## made just to fingerprint bytes that a dedup hit never writes.
+                var fingerprint_src: Bytes = bytes()
+                var chunk_is_direct = false
                 if existing == nil and chunk_len == bs:
-                    dedup_fp = self.dedup.compute_fingerprint(chunk)
+                    if placed == 0 and written == chunk_len:
+                        fingerprint_src = data
+                        chunk_is_direct = true
+                    else:
+                        fingerprint_src = bytes_slice(data, placed, placed + chunk_len)
+                    ## A repeated block can be confirmed from the CRC cache
+                    ## without building a fingerprint String or touching the
+                    ## bloom filter. If the cache misses, fall back to the
+                    ## exact table (the cache is direct-mapped and evicts).
+                    var existing_addr: Int = dedup_engine.check_block(fingerprint_src)
+                    if existing_addr < 0:
+                        dedup_fp = dedup_engine.compute_fingerprint(fingerprint_src)
+                        existing_addr = dedup_engine.check_fp(dedup_fp)
                     dedup_checked = true
-                    let existing_addr = self.dedup.check_fp(dedup_fp)
                     if existing_addr >= 0:
                         phys_blk = existing_addr
                         mapped_dedup_new = true
                         allocated_new = false
                         dedup_hit = true
-                        self.dedup.inc_ref(existing_addr)
+                        dedup_engine.inc_ref(existing_addr)
 
                 if phys_blk < 0:
-                    let alloc_info = self._alloc_block_addr("warm")
-                    if alloc_info == nil:
+                    phys_blk = self._alloc_data_block("warm")
+                    if phys_blk < 0:
                         failed = true
                         break
-                    phys_blk = alloc_info["physical_blk"]
-                    alloc_nid = alloc_info["nid"]
                     allocated_new = true
                     if dedup_checked:
-                        self.dedup.add_fp(dedup_fp, phys_blk)
+                        dedup_engine.add_fp(dedup_fp, phys_blk)
 
                 ## Copy-on-write, before anything is written and before any
                 ## sharing decision, because both of the steps below assume the
@@ -2220,7 +2249,22 @@ class VFS:
                         phys_blk = private_blk
                         wrote_cow = true
                         allocated_new = true
-                        alloc_nid = self._cow_nid
+
+                ## Materialise the chunk only when it is actually needed. A
+                ## full-block append uses the caller's buffer directly (the
+                ## fingerprint above already read it), and a dedup hit never
+                ## writes it at all. Previously every block allocated and copied
+                ## a 4 KiB buffer before dedup ran, which churned the GC on
+                ## exactly the append path this optimises.
+                var chunk: Bytes = bytes()
+                if not dedup_hit:
+                    if chunk_is_direct:
+                        chunk = data
+                    elif fingerprint_src != nil and bytes_len(fingerprint_src) == chunk_len:
+                        chunk = fingerprint_src
+                    else:
+                        chunk = bytes(chunk_len)
+                        bytes_copy_range(chunk, 0, data, placed, chunk_len)
 
                 ## A whole block of new content can share the block that already
                 ## holds these bytes instead of being written twice. Only worth
@@ -2232,14 +2276,14 @@ class VFS:
                     ## Hash once: the check and the registration below both need
                     ## the same fingerprint, and hashing a block walks all 4096
                     ## bytes in the interpreter.
-                    let chunk_fp: String = self.dedup.compute_fingerprint(chunk)
-                    let existing_addr = self.dedup.check_fp(chunk_fp)
+                    let chunk_fp: String = dedup_engine.compute_fingerprint(chunk)
+                    let existing_addr = dedup_engine.check_fp(chunk_fp)
                     if existing_addr >= 0 and existing_addr != phys_blk:
                         ## This allocation was made to hold content that turns out
                         ## to exist already, so hand it back rather than writing to
                         ## it and leaving the space stranded.
                         if allocated_new:
-                            self.allocator.free_block(alloc_nid)
+                            self.allocator.free_physical_block(phys_blk)
                         phys_blk = existing_addr
                         ## The extent below has to name the shared block, not the
                         ## one this file was going to use.
@@ -2248,10 +2292,10 @@ class VFS:
                         else:
                             mapped_dedup_new = true
                         allocated_new = false
-                        self.dedup.inc_ref(existing_addr)
+                        dedup_engine.inc_ref(existing_addr)
                         dedup_hit = true
                     else:
-                        self.dedup.add_fp(chunk_fp, phys_blk)
+                        dedup_engine.add_fp(chunk_fp, phys_blk)
 
                 if not dedup_hit:
                     self._write_block(phys_blk, chunk, chunk_off)
@@ -2267,9 +2311,9 @@ class VFS:
                     ## Split the extent before re-pointing this block. A first-block
                     ## copy-on-write over a multi-block run has to keep the rest of
                     ## the run mapped; insert_extent() would delete the run record.
-                    self.extent.replace_block(f.ino, f.pos + placed - chunk_off, phys_blk)
+                    extent_tree.replace_block(fd_ino, fd_pos + placed - chunk_off, phys_blk)
                 elif mapped_dedup_new:
-                    self.extent.insert_extent(f.ino, f.pos + placed, phys_blk, chunk_len)
+                    extent_tree.insert_extent(fd_ino, fd_pos + placed, phys_blk, chunk_len)
                 elif allocated_new:
                     ## Length is in bytes, not blocks: end_offset() is
                     ## file_offset + length, so passing 1 described every extent
@@ -2277,7 +2321,7 @@ class VFS:
                     ## extents of length 1 rather than one of 8192, which left the
                     ## extent map -- the authoritative description of a file's
                     ## block layout -- wrong for every block-mapped file.
-                    self.extent.insert_extent(f.ino, f.pos + placed, phys_blk, chunk_len)
+                    extent_tree.insert_extent(fd_ino, fd_pos + placed, phys_blk, chunk_len)
                 placed = placed + chunk_len
 
             if failed:
@@ -2289,10 +2333,19 @@ class VFS:
             ## the underlying blocks still held the other 8178.
             if new_size > inode_obj.size:
                 inode_obj.size = new_size
-        self.inode.update_inode(f.ino)
+        ## Capture the key at get_inode() time; the manager's cache is shared
+        ## with other lookups and may have moved on by the end of the loop.
+        inode_mgr.dirty_inodes[inode_key] = true
         ## The cached copy of this inode's content is now wrong.
-        self._invalidate_content(f.ino)
-        f.pos = f.pos + written
+        let content_cache = self.content_cache
+        if content_cache != nil:
+            var content_key: String = self._content_key
+            if self._content_key_ino != fd_ino:
+                self._content_key_ino = fd_ino
+                content_key = str(fd_ino)
+                self._content_key = content_key
+            dict_delete(content_cache, content_key)
+        f.pos = fd_pos + written
         ## Opportunistic background collection. There is no worker thread or
         ## idle loop in this runtime, so "background" means "after a write has
         ## already completed, not on the allocation failure path". The threshold
@@ -2821,8 +2874,13 @@ class VFS:
     proc _invalidate_content(self, ino: Int):
         if self.content_cache == nil:
             return
-        if dict_has(self.content_cache, str(ino)):
-            dict_delete(self.content_cache, str(ino))
+        if self._content_key_ino != ino:
+            self._content_key_ino = ino
+            self._content_key = str(ino)
+        let key: String = self._content_key
+        ## dict_delete() is a no-op when the key is absent, so this needs one
+        ## lookup instead of has-then-delete.
+        dict_delete(self.content_cache, key)
 
     ## Decode an inline payload that may be stored compressed.
     ##
@@ -2906,7 +2964,7 @@ class VFS:
                 ## Never write past the inode's size.
                 if dst + take > size:
                     take = size - dst
-                let blk_data = self._read_block(blk)
+                let blk_data = self._read_block(blk, false)
                 var copy_len: Int = take
                 if copy_len > bytes_len(blk_data):
                     copy_len = bytes_len(blk_data)
@@ -3059,7 +3117,11 @@ class VFS:
                 continue
             let phys: Int = tonumber(key)
             if self.dedup != nil:
-                self.dedup.dec_ref(phys)
+                let remaining: Int = self.dedup.dec_ref(phys)
+                if remaining <= 0:
+                    ## Nothing maps this block any more. Forget its fingerprint
+                    ## and CRC-cache entry before the block can be reused.
+                    self.dedup.remove_block(phys)
             if self.allocator.free_physical_block(phys):
                 freed = freed + 1
         return freed

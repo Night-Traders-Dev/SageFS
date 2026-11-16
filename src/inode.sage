@@ -551,6 +551,22 @@ class InodeManager:
         ## Dirty set: str(ino) -> true for inodes modified since last checkpoint
         self.dirty_inodes = {}
 
+        ## Last lookup key. get_inode() and update_inode() run on every write,
+        ## and str(ino) allocates; sequential writes reuse the same inode.
+        self._last_ino = -1
+        self._last_key = ""
+        self._last_inode = nil
+
+    proc _ino_key(self, ino: Int) -> String:
+        if self._last_ino != ino:
+            self._last_ino = ino
+            self._last_key = str(ino)
+            ## update_inode() goes through this helper without touching
+            ## _last_inode. Leaving the old object cached under the new ino
+            ## made get_inode(N) return the previous inode's object.
+            self._last_inode = nil
+        return self._last_key
+
     # -------------------------------------------------------------------------
     # Inode allocation
     # -------------------------------------------------------------------------
@@ -656,10 +672,12 @@ class InodeManager:
         ##
         ## Returns the SageFSInode if found, or nil if the inode does not
         ## exist in the in-memory table.
-        let key: String = str(ino)
-        if dict_has(self.inodes, key):
-            return self.inodes[key]
-        return nil
+        if ino == self._last_ino and self._last_inode != nil:
+            return self._last_inode
+        let key: String = self._ino_key(ino)
+        let inode = self.inodes[key]
+        self._last_inode = inode
+        return inode
 
     # -------------------------------------------------------------------------
     # Deletion
@@ -687,6 +705,8 @@ class InodeManager:
 
         ## Remove from tables
         dict_delete(self.inodes, key)
+        if self._last_ino == ino:
+            self._last_inode = nil
         if dict_has(self.dirty_inodes, key):
             dict_delete(self.dirty_inodes, key)
 
@@ -705,8 +725,8 @@ class InodeManager:
         ## Must be called after any mutation to inode metadata or data
         ## pointers.  The checkpoint subsystem uses the dirty set to
         ## determine which inodes need to be flushed to stable storage.
-        let key: String = str(ino)
-        if dict_has(self.inodes, key):
+        let key: String = self._ino_key(ino)
+        if self.inodes[key] != nil:
             self.dirty_inodes[key] = true
 
     proc get_dirty_inodes(self) -> Array:

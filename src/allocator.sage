@@ -212,6 +212,33 @@ class BlockAllocator:
         let seg_type = map_temperature_to_seg_type(temperature, false)
         return self._allocate_block(seg_type)
 
+    ## Allocate a data block without a NAT entry.
+    ##
+    ## File data is located through extents, which store physical block
+    ## addresses; the NAT is only needed for node blocks. Allocating a nid for
+    ## every data block meant two NATEntry objects, a journal insert, and
+    ## several string-keyed dictionary entries per 4 KiB write. On a unique
+    ## sequential write that dominated the allocation cost.
+    ##
+    ## Returns the physical block address, or -1 on failure.
+    proc allocate_data_physical(self, temperature: String) -> Int:
+        let seg_type = map_temperature_to_seg_type(temperature, false)
+        let cached = self.get_preallocated(seg_type)
+        var physical_blk = -1
+        if cached != nil:
+            physical_blk = cached["physical_blk"]
+        else:
+            try:
+                let alloc = self.seg_mgr.allocate_block(seg_type)
+                if alloc == nil:
+                    return -1
+                physical_blk = alloc["physical_blk"]
+            catch e:
+                return -1
+        self.allocated_blocks = self.allocated_blocks + 1
+        self.stats_writes = self.stats_writes + 1
+        return physical_blk
+
     ## Allocate a single node block at the given temperature.
     ##
     ## Node blocks hold inodes and indirect block pointers. They are

@@ -34,6 +34,30 @@ class Extent:
         return b
 
 
+## Serialize extent fields without constructing an Extent. The flush path
+## already has the three numbers and only needs the 24-byte record; a wrapper
+## object per pending extent would be one more allocation for the GC.
+proc extent_bytes(file_offset: Int, block_addr: Int, length: Int) -> Bytes:
+    let b = bytes()
+    for i in range(8):
+        bytes_push(b, (file_offset >> (56 - i * 8)) & 0xFF)
+    for i in range(8):
+        bytes_push(b, (block_addr >> (56 - i * 8)) & 0xFF)
+    for i in range(8):
+        bytes_push(b, (length >> (56 - i * 8)) & 0xFF)
+    return b
+
+
+## Read one 8-byte big-endian field from a serialized extent.
+proc extent_field(data: Bytes, start: Int) -> Int:
+    var value: Int = 0
+    var i: Int = start
+    while i < start + 8:
+        value = (value << 8) | bytes_get(data, i)
+        i = i + 1
+    return value
+
+
 proc extent_from_bytes(data: Bytes) -> Extent:
     ## Deserializes a Bytes object into an Extent.
     if bytes_len(data) < 24:
@@ -62,7 +86,13 @@ class ExtentTree:
 
     proc init(self, tree_engine: btree.BTreeEngine, block_size: Int = 4096):
         self.btree = tree_engine
+        ## Pending extents are stored in three parallel arrays per inode
+        ## (offset, physical block, length) rather than one Extent object per
+        ## entry. A 64 MiB sequential write creates thousands of records, and
+        ## the wrapper objects were pure GC overhead until flush.
         self.pending = {}
+        self.pending_addrs = {}
+        self.pending_lengths = {}
         self.pending_starts = {}
         self.pending_unaligned = {}
         self.pending_count = 0
@@ -70,6 +100,26 @@ class ExtentTree:
         ## punch_hole() has to convert a byte range into a block-number delta,
         ## and it was adding byte offsets straight to block addresses.
         self.block_size = block_size
+        ## The pending maps are keyed by str(ino). Sequential writes hit the
+        ## same inode thousands of times, and str() allocates a String every
+        ## call, so remember the last key. This is a correctness-neutral cache:
+        ## a different inode simply recomputes it.
+        self._pending_key_ino = -1
+        self._pending_key = ""
+        self._pending_entries = nil
+        self._pending_addrs = nil
+        self._pending_lengths = nil
+        self._pending_starts_ready = false
+
+    proc _ino_key(self, ino: Int) -> String:
+        if self._pending_key_ino != ino:
+            self._pending_key_ino = ino
+            self._pending_key = str(ino)
+            self._pending_entries = nil
+            self._pending_addrs = nil
+            self._pending_lengths = nil
+            self._pending_starts_ready = false
+        return self._pending_key
 
     ## Build a BTreeKey for an extent at the given inode and file offset.
     proc _key(self, ino: Int, offset: Int) -> btree.BTreeKey:
@@ -193,8 +243,9 @@ class ExtentTree:
     ## write and the whole append loop O(N^2). An indexed search for the first
     ## possible key answers the same question in O(log N).
     proc has_extents(self, ino: Int) -> Bool:
-        let pending_key: String = str(ino)
-        if dict_has(self.pending, pending_key) and len(self.pending[pending_key]) > 0:
+        let pending_key: String = self._ino_key(ino)
+        let pending_entries = self.pending[pending_key]
+        if pending_entries != nil and len(pending_entries) > 0:
             return true
         let sgr = self._search_ge(self._key(ino, 0))
         if sgr == nil:
@@ -276,29 +327,61 @@ class ExtentTree:
             self._insert_extent_now(ino, file_offset, block_addr, length, false)
             return true
 
-        let pending_key: String = str(ino)
-        if not dict_has(self.pending, pending_key):
-            self.pending[pending_key] = []
-            self.pending_starts[pending_key] = {}
-            self.pending_unaligned[pending_key] = false
-        let entries = self.pending[pending_key]
-        if len(entries) > 0:
-            let last = entries[len(entries) - 1]
-            let left_blocks: Int = self._full_block_span(last.length)
-            if left_blocks >= 0 and last.end_offset() == file_offset and last.block_addr + left_blocks == block_addr:
-                if last.length + length <= MAX_EXTENT_LEN:
-                    last.length = last.length + length
-                    if self.block_size > 0 and (length % self.block_size != 0 or last.length % self.block_size != 0):
+        let bs: Int = self.block_size
+        var pending_key: String = self._pending_key
+        if self._pending_key_ino != ino:
+            self._pending_key_ino = ino
+            pending_key = str(ino)
+            self._pending_key = pending_key
+            self._pending_entries = nil
+            self._pending_addrs = nil
+            self._pending_lengths = nil
+            self._pending_starts_ready = false
+        var offsets = self._pending_entries
+        if offsets == nil:
+            if not dict_has(self.pending, pending_key):
+                self.pending[pending_key] = []
+                self.pending_addrs[pending_key] = []
+                self.pending_lengths[pending_key] = []
+                ## The start-offset index is built on first lookup. Sequential
+                ## appends never look a pending extent up again before flush, and
+                ## building it eagerly cost one str() and one dict insert per
+                ## 4 KiB block.
+                self.pending_starts[pending_key] = nil
+                self._pending_starts_ready = false
+                self.pending_unaligned[pending_key] = false
+            offsets = self.pending[pending_key]
+            self._pending_entries = offsets
+            self._pending_addrs = self.pending_addrs[pending_key]
+            self._pending_lengths = self.pending_lengths[pending_key]
+        let addrs = self._pending_addrs
+        let lengths = self._pending_lengths
+        let count: Int = len(offsets)
+        if count > 0:
+            let li: Int = count - 1
+            let last_len: Int = lengths[li]
+            let last_off: Int = offsets[li]
+            var left_blocks: Int = -1
+            if bs > 0 and last_len > 0 and last_len % bs == 0:
+                left_blocks = int(last_len / bs)
+            if left_blocks >= 0 and last_off + last_len == file_offset and addrs[li] + left_blocks == block_addr:
+                if last_len + length <= MAX_EXTENT_LEN:
+                    let merged_len: Int = last_len + length
+                    lengths[li] = merged_len
+                    if bs > 0 and (length % bs != 0 or merged_len % bs != 0):
                         self.pending_unaligned[pending_key] = true
                     return true
-        let pending_ext = Extent(file_offset, block_addr, length)
-        push(entries, pending_ext)
-        let starts = self.pending_starts[pending_key]
-        starts[str(file_offset)] = pending_ext
-        if self.block_size > 0 and (file_offset % self.block_size != 0 or length % self.block_size != 0):
+        push(offsets, file_offset)
+        push(addrs, block_addr)
+        push(lengths, length)
+        if self._pending_starts_ready:
+            let starts = self.pending_starts[pending_key]
+            starts[str(file_offset)] = count
+        if bs > 0 and (file_offset % bs != 0 or length % bs != 0):
             self.pending_unaligned[pending_key] = true
-        self.pending_count = self.pending_count + 1
-        if self.pending_count >= 4096:
+        let next_count: Int = self.pending_count + 1
+        self.pending_count = next_count
+        if next_count >= 4096:
             self.flush()
         return true
 
@@ -306,71 +389,104 @@ class ExtentTree:
         if len(dict_keys(self.pending)) == 0:
             return
         let batches = self.pending
+        let batch_addrs = self.pending_addrs
+        let batch_lengths = self.pending_lengths
+        ## Pending extents are stored in three parallel arrays per inode
+        ## (offset, physical block, length) rather than one Extent object per
+        ## entry. A 64 MiB sequential write creates thousands of records, and
+        ## the wrapper objects were pure GC overhead until flush.
         self.pending = {}
+        self.pending_addrs = {}
+        self.pending_lengths = {}
         self.pending_starts = {}
         self.pending_unaligned = {}
         self.pending_count = 0
+        self._pending_entries = nil
+        self._pending_addrs = nil
+        self._pending_lengths = nil
+        self._pending_starts_ready = false
         self.btree.begin_batch()
         for key in dict_keys(batches):
             let ino: Int = tonumber(key)
-            let entries = batches[key]
-            for entry in entries:
-                self._insert_extent_now(ino, entry.file_offset, entry.block_addr, entry.length, true)
+            let offsets = batches[key]
+            let addrs = batch_addrs[key]
+            let lengths = batch_lengths[key]
+            var ei: Int = 0
+            while ei < len(offsets):
+                self._insert_extent_now(ino, offsets[ei], addrs[ei], lengths[ei], true)
+                ei = ei + 1
         self.btree.end_batch()
 
     proc _insert_extent_now(self, ino: Int, file_offset: Int, block_addr: Int, length: Int,
                             allow_merge: Bool):
         if not allow_merge:
-            let plain = Extent(file_offset, block_addr, length)
-            self.btree.insert(self._key(ino, file_offset), plain.serialize())
+            self.btree.insert(self._key(ino, file_offset),
+                              extent_bytes(file_offset, block_addr, length))
             return
 
         let new_key = self._key(ino, file_offset)
         let nb = self._search_neighbors(new_key)
-        ## Copy the neighbour values before deleting anything. A node that is
+        ## Copy the neighbour fields before deleting anything. A node that is
         ## already part of the current generation is mutated in place by delete,
         ## so an index into its items is only valid until the first delete.
-        var left_ext = nil
-        var right_ext = nil
+        ##
+        ## Parse the three integers rather than materialising Extent wrappers:
+        ## a flush inserts thousands of records, and two throwaway objects per
+        ## record was pure GC traffic.
+        var has_left: Bool = false
+        var left_off: Int = 0
+        var left_addr: Int = 0
+        var left_len: Int = 0
+        var has_right: Bool = false
+        var right_off: Int = 0
+        var right_addr: Int = 0
+        var right_len: Int = 0
         var exact_found = nb["exact"] != nil
         if nb["prev"] != nil:
             let p_leaf = nb["prev"]["leaf"]
             let p_item = p_leaf.items[nb["prev"]["idx"]]
             if p_item.key.object_id == ino and p_item.key.type == EXTENT_ITEM:
-                left_ext = extent_from_bytes(self._read_data(p_leaf, p_item))
+                let p_data = self._read_data(p_leaf, p_item)
+                left_off = extent_field(p_data, 0)
+                left_addr = extent_field(p_data, 8)
+                left_len = extent_field(p_data, 16)
+                has_left = true
         if nb["next"] != nil:
             let n_leaf = nb["next"]["leaf"]
             let n_item = n_leaf.items[nb["next"]["idx"]]
             if n_item.key.object_id == ino and n_item.key.type == EXTENT_ITEM:
-                right_ext = extent_from_bytes(self._read_data(n_leaf, n_item))
+                let n_data = self._read_data(n_leaf, n_item)
+                right_off = extent_field(n_data, 0)
+                right_addr = extent_field(n_data, 8)
+                right_len = extent_field(n_data, 16)
+                has_right = true
 
-        if left_ext != nil:
-            let left_blocks: Int = self._full_block_span(left_ext.length)
-            if left_blocks >= 0 and left_ext.end_offset() == file_offset and left_ext.block_addr + left_blocks == block_addr:
-                if left_ext.length + length <= MAX_EXTENT_LEN:
-                    file_offset = left_ext.file_offset
-                    block_addr = left_ext.block_addr
-                    length = left_ext.length + length
+        if has_left:
+            let left_blocks: Int = self._full_block_span(left_len)
+            if left_blocks >= 0 and left_off + left_len == file_offset and left_addr + left_blocks == block_addr:
+                if left_len + length <= MAX_EXTENT_LEN:
+                    file_offset = left_off
+                    block_addr = left_addr
+                    length = left_len + length
 
         var merge_right = false
-        if right_ext != nil:
+        if has_right:
             let run_blocks: Int = self._full_block_span(length)
-            if right_ext.file_offset > file_offset:
-                if run_blocks >= 0 and file_offset + length == right_ext.file_offset and block_addr + run_blocks == right_ext.block_addr:
-                    if length + right_ext.length <= MAX_EXTENT_LEN:
+            if right_off > file_offset:
+                if run_blocks >= 0 and file_offset + length == right_off and block_addr + run_blocks == right_addr:
+                    if length + right_len <= MAX_EXTENT_LEN:
                         merge_right = true
 
         if exact_found:
             self.btree.delete(new_key)
         if merge_right:
-            self.btree.delete(self._key(ino, right_ext.file_offset))
-            length = length + right_ext.length
+            self.btree.delete(self._key(ino, right_off))
+            length = length + right_len
 
         # Insert at the left extent's key when merged, which replaces its old
         # record, otherwise at the original offset.
         let final_key = self._key(ino, file_offset)
-        let new_ext = Extent(file_offset, block_addr, length)
-        self.btree.insert(final_key, new_ext.serialize())
+        self.btree.insert(final_key, extent_bytes(file_offset, block_addr, length))
 
     ## Find the item immediately before and after `key` in one tree descent.
     ##
@@ -448,23 +564,35 @@ class ExtentTree:
     ## Look up the extent containing the given logical file offset.
     ## Returns the Extent, or nil if no extent maps to the offset.
     proc lookup_extent(self, ino: Int, file_offset: Int) -> Extent:
-        let pending_key: String = str(ino)
+        let pending_key: String = self._ino_key(ino)
         if dict_has(self.pending, pending_key):
-            let starts = self.pending_starts[pending_key]
+            let offsets = self.pending[pending_key]
+            let addrs = self.pending_addrs[pending_key]
+            let lengths = self.pending_lengths[pending_key]
+            var starts = self.pending_starts[pending_key]
+            if starts == nil:
+                ## First lookup into this batch: build the offset index from the
+                ## entries inserted so far, then keep it current.
+                starts = {}
+                var si: Int = 0
+                while si < len(offsets):
+                    starts[str(offsets[si])] = si
+                    si = si + 1
+                self.pending_starts[pending_key] = starts
+                self._pending_starts_ready = true
             let start_key: String = str(file_offset)
-            if dict_has(starts, start_key):
-                return starts[start_key]
+            let start_idx = starts[start_key]
+            if start_idx != nil:
+                return Extent(offsets[start_idx], addrs[start_idx], lengths[start_idx])
             var scan_pending: Bool = true
             if self.block_size > 0 and file_offset % self.block_size == 0:
                 if not self.pending_unaligned[pending_key]:
                     scan_pending = false
             if scan_pending:
-                let entries = self.pending[pending_key]
-                var pi: Int = len(entries) - 1
+                var pi: Int = len(offsets) - 1
                 while pi >= 0:
-                    let pext = entries[pi]
-                    if pext.file_offset <= file_offset and pext.end_offset() > file_offset:
-                        return pext
+                    if offsets[pi] <= file_offset and offsets[pi] + lengths[pi] > file_offset:
+                        return Extent(offsets[pi], addrs[pi], lengths[pi])
                     pi = pi - 1
         let sgr = self._search_ge(self._key(ino, file_offset))
         if sgr == nil:
