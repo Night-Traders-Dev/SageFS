@@ -789,12 +789,13 @@ class ExtentAllocator:
             if request_count > MAX_EXTENT_LEN:
                 request_count = MAX_EXTENT_LEN
 
-            let alloc_res = self.block_allocator.allocate_data_block(temperature)
-            if not alloc_res.is_success():
+            ## Extents address physical blocks, so a data allocation here does
+            ## not need a NAT entry.
+            let start_block: Int = self.block_allocator.allocate_data_physical(temperature)
+            if start_block < 0:
                 break
 
             let actual_count = 1
-            let start_block = alloc_res.physical_blk
 
             let ext = Extent(current_offset, start_block, actual_count)
             push(allocated, ext)

@@ -3305,24 +3305,28 @@ class VFS:
             ## Allocate outside the victim. The reservation above should make
             ## this succeed first time; the loop is a guard for a cached block
             ## that was reserved before the victim was chosen.
-            var dest: Any = nil
+            ##
+            ## Relocated file data is addressed by extents, so it needs only a
+            ## physical block. Allocating a NAT nid here left a mapping that
+            ## nothing would ever look up or free.
+            var dest: Int = -1
             var tries: Int = 0
             while tries < 32:
-                let alloc = self.allocator.allocate_data_block("cold")
-                if not alloc.is_success():
+                let candidate: Int = self.allocator.allocate_data_physical("cold")
+                if candidate < 0:
                     break
-                if alloc.physical_blk >= seg_start and alloc.physical_blk < seg_end:
-                    self.allocator.free_block(alloc.nid)
+                if candidate >= seg_start and candidate < seg_end:
+                    self.allocator.free_physical_block(candidate)
                     tries = tries + 1
                     continue
-                dest = alloc
+                dest = candidate
                 break
-            if dest == nil:
+            if dest < 0:
                 failed = true
                 break
 
             let contents: Bytes = self._read_block(old_blk)
-            self._write_block(dest.physical_blk, contents)
+            self._write_block(dest, contents)
 
             ## Keep dedup's view of the block: the fingerprint must follow the
             ## bytes, and the reference count is the number of extent records
@@ -3330,16 +3334,16 @@ class VFS:
             let refs: Int = self.dedup.ref_count(old_blk)
             if refs > 0:
                 self.dedup.remove_block(old_blk)
-                self.dedup.add_fingerprint(contents, dest.physical_blk)
+                self.dedup.add_fingerprint(contents, dest)
                 var extra: Int = 1
                 while extra < refs:
-                    self.dedup.inc_ref(dest.physical_blk)
+                    self.dedup.inc_ref(dest)
                     extra = extra + 1
 
-            ## This also invalidates the old SIT bit, returns its nid and keeps
-            ## the allocated count level (the destination added one).
+            ## This also invalidates the old SIT bit and keeps the allocated
+            ## count level (the destination added one).
             self.allocator.free_physical_block(old_blk)
-            moved[key] = dest.physical_blk
+            moved[key] = dest
             moved_count = moved_count + 1
             li = li + 1
 
