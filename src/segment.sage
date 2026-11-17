@@ -297,6 +297,21 @@ class SITEntry:
 
         # Pack valid_bitmap: 512 bits into 64 bytes.
         # Each byte stores 8 consecutive bitmap entries, LSB-first.
+        ## Most volumes save hundreds of empty segments and a handful of full
+        ## ones. Packing all 512 bits for each empty entry made unmount spend
+        ## most of its time storing zeroes into a buffer that was already zero.
+        if self.valid_blocks == 0:
+            return buf
+        if self.valid_blocks == self.blocks_per_segment:
+            let whole_bytes: Int = int(self.blocks_per_segment / 8)
+            var fb: Int = 0
+            while fb < whole_bytes:
+                bytes_set(buf, 8 + fb, 0xFF)
+                fb = fb + 1
+            let tail_bits: Int = self.blocks_per_segment % 8
+            if tail_bits > 0:
+                bytes_set(buf, 8 + whole_bytes, (1 << tail_bits) - 1)
+            return buf
         for byte_idx in range(64):
             let packed_byte = 0
             for bit_idx in range(8):
@@ -325,11 +340,50 @@ class SITEntry:
         if bytes_len(data) < SIT_ENTRY_SIZE:
             return false
         self.segno = bytes_get(data, 0) | (bytes_get(data, 1) << 8) | (bytes_get(data, 2) << 16) | (bytes_get(data, 3) << 24)
-        ## Clear first, so a short bitmap cannot leave stale bits behind.
-        var i: Int = 0
-        while i < self.blocks_per_segment:
-            self.valid_bitmap[i] = 0
-            i = i + 1
+        let stored_count: Int = bytes_get(data, 4) | (bytes_get(data, 5) << 8) | (bytes_get(data, 6) << 16) | (bytes_get(data, 7) << 24)
+        ## An empty segment's packed bitmap is 64 zero bytes. Most entries on a
+        ## fresh volume are empty, and walking all 512 bits for each one made
+        ## every mount spend most of its SIT time proving zero == zero.
+        if stored_count == 0:
+            var nonzero: Bool = false
+            var si: Int = 0
+            while si < 64:
+                if bytes_get(data, 8 + si) != 0:
+                    nonzero = true
+                    break
+                si = si + 1
+            if not nonzero:
+                let empty_bitmap = self.valid_bitmap
+                var ei: Int = 0
+                while ei < self.blocks_per_segment:
+                    empty_bitmap[ei] = 0
+                    ei = ei + 1
+                self.valid_blocks = 0
+                return true
+        if stored_count == self.blocks_per_segment:
+            let whole_bytes: Int = int(self.blocks_per_segment / 8)
+            let tail_bits: Int = self.blocks_per_segment % 8
+            var all_set: Bool = true
+            var fi: Int = 0
+            while fi < whole_bytes:
+                if bytes_get(data, 8 + fi) != 0xFF:
+                    all_set = false
+                    break
+                fi = fi + 1
+            if all_set and tail_bits > 0:
+                if bytes_get(data, 8 + whole_bytes) != (1 << tail_bits) - 1:
+                    all_set = false
+            if all_set:
+                let full_bitmap = self.valid_bitmap
+                var ui: Int = 0
+                while ui < self.blocks_per_segment:
+                    full_bitmap[ui] = 1
+                    ui = ui + 1
+                self.valid_blocks = self.blocks_per_segment
+                return true
+        ## Set every entry from its packed bit, rather than clearing all of them
+        ## and then setting the live ones again.
+        let bm = self.valid_bitmap
         var count: Int = 0
         var byte_idx: Int = 0
         while byte_idx < 64:
@@ -339,8 +393,10 @@ class SITEntry:
                 let bitmap_idx = byte_idx * 8 + bit_idx
                 if bitmap_idx < self.blocks_per_segment:
                     if (packed & (1 << bit_idx)) != 0:
-                        self.valid_bitmap[bitmap_idx] = 1
+                        bm[bitmap_idx] = 1
                         count = count + 1
+                    else:
+                        bm[bitmap_idx] = 0
                 bit_idx = bit_idx + 1
             byte_idx = byte_idx + 1
         self.valid_blocks = count
