@@ -229,10 +229,9 @@ class BlockAllocator:
             physical_blk = cached["physical_blk"]
         else:
             try:
-                let alloc = self.seg_mgr.allocate_block(seg_type)
-                if alloc == nil:
+                physical_blk = self.seg_mgr.allocate_block_addr(seg_type)
+                if physical_blk < 0:
                     return -1
-                physical_blk = alloc["physical_blk"]
             catch e:
                 return -1
         self.allocated_blocks = self.allocated_blocks + 1

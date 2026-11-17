@@ -724,7 +724,13 @@ class SegmentManager:
     ##     "block_offset" — Offset within the segment (0 to 511)
     ##     "physical_blk" — Absolute block address on disk
     ##   Returns nil if allocation fails (no free segments available).
-    proc allocate_block(self, seg_type_str: String) -> Dict:
+    ## Allocate a single block and return only its physical address.
+    ##
+    ## Data extents store physical addresses, so the per-write data path does
+    ## not need the result dictionary allocate_block() builds. Avoiding that
+    ## dictionary removes an allocation and two dictionary inserts from every
+    ## 4 KiB unique write.
+    proc allocate_block_addr(self, seg_type_str: String) -> Int:
         let type_int = seg_type_to_int(seg_type_str)
         if type_int == -1:
             raise "SegmentManager.allocate_block: invalid segment type '" + seg_type_str + "'"
@@ -736,7 +742,7 @@ class SegmentManager:
             # No current segment assigned — allocate the first one
             current_segno = self.allocate_segment(seg_type_str)
             if current_segno == -1:
-                return nil
+                return -1
         else:
             # Check if current segment is full
             let current_entry = self.sit_entries[current_segno]
@@ -744,7 +750,7 @@ class SegmentManager:
                 # Current segment exhausted — rotate to a new one
                 current_segno = self.allocate_segment(seg_type_str)
                 if current_segno == -1:
-                    return nil
+                    return -1
 
         # Find a free block within the current segment
         let entry = self.sit_entries[current_segno]
@@ -755,7 +761,7 @@ class SegmentManager:
             # defensively. Try allocating a new segment.
             current_segno = self.allocate_segment(seg_type_str)
             if current_segno == -1:
-                return nil
+                return -1
             entry = self.sit_entries[current_segno]
             block_offset = entry.find_free_block()
             if block_offset == -1:
@@ -766,11 +772,32 @@ class SegmentManager:
         entry.mark_valid(block_offset)
 
         # Compute absolute physical block address
-        let physical_blk = self.get_physical_block(current_segno, block_offset)
+        return self.get_physical_block(current_segno, block_offset)
 
+    ## Allocate a single block from the current segment for the given type.
+    ##
+    ## This is the primary allocation entry point for node and metadata writes.
+    ## It finds a free block in the current segment for the specified log type.
+    ## If the current segment is full (or not yet assigned), it automatically
+    ## allocates a new segment.
+    ##
+    ## Args:
+    ##   seg_type_str: Segment type string indicating which log head to use.
+    ##
+    ## Returns:
+    ##   Dict with keys:
+    ##     "segno"        — Segment number containing the allocated block
+    ##     "block_offset" — Offset within the segment (0 to 511)
+    ##     "physical_blk" — Absolute block address on disk
+    ##   Returns nil if allocation fails (no free segments available).
+    proc allocate_block(self, seg_type_str: String) -> Dict:
+        let physical_blk = self.allocate_block_addr(seg_type_str)
+        if physical_blk < 0:
+            return nil
+        let loc = self.get_block_location(physical_blk)
         let result = {}
-        result["segno"] = current_segno
-        result["block_offset"] = block_offset
+        result["segno"] = loc["segno"]
+        result["block_offset"] = loc["block_offset"]
         result["physical_blk"] = physical_blk
         return result
 
