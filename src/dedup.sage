@@ -131,16 +131,16 @@ class DedupEngine:
         if self.fingerprint_algo != DEDUP_FP_FAST:
             return -1
         let crc: Int = checksum.crc32c(data) & 0xFFFFFFFF
-        ## Keep the digest for the caller. The write path checks this cache and
-        ## then registers a miss with the same fingerprint; recomputing CRC32C
-        ## walked the whole block a second time.
-        self.last_crc = crc
-        self.last_fp = "fp_" + str(crc)
         let idx: Int = crc & (DEDUP_CRC_CACHE_SIZE - 1)
         if self.crc_cache_crc[idx] == crc:
             self.hits = self.hits + 1
             self.total_deduped = self.total_deduped + 1
             return self.crc_cache_addr[idx]
+        ## Keep the digest for the caller only on a miss. The write path then
+        ## registers that same fingerprint, so recomputing CRC32C walked the
+        ## whole block a second time. A hit avoids the string allocation.
+        self.last_crc = crc
+        self.last_fp = "fp_" + str(crc)
         return -1
 
     proc bloom_test(self, fp: String) -> Bool:
@@ -294,9 +294,11 @@ class DedupEngine:
             ## has already dropped it.
 
 
-    proc inc_ref(self, block_addr: Int) -> Int:
+    proc inc_ref(self, block_addr: Int, registered: Bool = false) -> Int:
         ## Inline _block_key(): this runs once per deduplicated block on the
         ## sequential-write path, and a method dispatch per 4 KiB is measurable.
+        ## `registered` says the caller already found this address in dedup, so
+        ## the implicit-reference check can skip a dictionary probe.
         var key: String = ""
         if block_addr < 0:
             key = str(block_addr)
@@ -316,7 +318,7 @@ class DedupEngine:
             let next = refs + 1
             self.reference_counts[key] = next
             return next
-        if dict_has(self.block_to_fp, key):
+        if registered or dict_has(self.block_to_fp, key):
             ## Registered blocks still at one reference have no explicit entry.
             self.reference_counts[key] = 2
             return 2

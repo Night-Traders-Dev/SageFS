@@ -2242,7 +2242,7 @@ class VFS:
                         mapped_dedup_new = true
                         allocated_new = false
                         dedup_hit = true
-                        dedup_engine.inc_ref(existing_addr)
+                        dedup_engine.inc_ref(existing_addr, true)
 
                 if phys_blk < 0:
                     phys_blk = self._alloc_data_block("warm")
@@ -2326,7 +2326,7 @@ class VFS:
                         else:
                             mapped_dedup_new = true
                         allocated_new = false
-                        dedup_engine.inc_ref(existing_addr)
+                        dedup_engine.inc_ref(existing_addr, true)
                         dedup_hit = true
                     else:
                         dedup_engine.add_fp(chunk_fp, phys_blk)
