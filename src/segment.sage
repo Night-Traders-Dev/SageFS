@@ -511,6 +511,17 @@ class SegmentManager:
             "node_warm": -1,
             "node_cold": -1
         }
+        ## Fast cursor for the hot sequential allocation path. The generic
+        ## allocate_block_addr() does a string-keyed current-segment lookup, a
+        ## SIT lookup and a free-block scan for every 4 KiB block. This records
+        ## the last segment and the next offset, and falls back to the generic
+        ## path whenever the cursor is stale.
+        self._fast_seg_type = ""
+        self._fast_segno = -1
+        self._fast_entry = nil
+        self._fast_next_off = 0
+        self._fast_epoch = 0
+        self._seg_epoch = 0
 
     ## Retrieve the SIT entry for a given segment number.
     ##
@@ -590,6 +601,7 @@ class SegmentManager:
             "node_warm": -1,
             "node_cold": -1
         }
+        self._seg_epoch = self._seg_epoch + 1
         return loaded
 
     ## Write the in-memory SIT back into the volume buffer.
@@ -761,6 +773,7 @@ class SegmentManager:
 
         # Set as the current segment for this log type
         self.current_segments[seg_type_str] = segno
+        self._seg_epoch = self._seg_epoch + 1
 
         return segno
 
@@ -787,6 +800,16 @@ class SegmentManager:
     ## dictionary removes an allocation and two dictionary inserts from every
     ## 4 KiB unique write.
     proc allocate_block_addr(self, seg_type_str: String) -> Int:
+        if self._fast_segno >= 0 and self._fast_seg_type == seg_type_str and self._seg_epoch == self._fast_epoch:
+            let fast_entry = self._fast_entry
+            let fast_off: Int = self._fast_next_off
+            if fast_off < self.blocks_per_segment and fast_entry.valid_bitmap[fast_off] == 0:
+                fast_entry.valid_bitmap[fast_off] = 1
+                fast_entry.valid_blocks = fast_entry.valid_blocks + 1
+                fast_entry.next_free = fast_off + 1
+                self._fast_next_off = fast_off + 1
+                return self.main_start_blk + self._fast_segno * self.blocks_per_segment + fast_off
+
         let type_int = seg_type_to_int(seg_type_str)
         if type_int == -1:
             raise "SegmentManager.allocate_block: invalid segment type '" + seg_type_str + "'"
@@ -826,6 +849,11 @@ class SegmentManager:
 
         # Mark the block as valid
         entry.mark_valid(block_offset)
+        self._fast_seg_type = seg_type_str
+        self._fast_segno = current_segno
+        self._fast_entry = entry
+        self._fast_next_off = block_offset + 1
+        self._fast_epoch = self._seg_epoch
 
         # Compute absolute physical block address
         return self.get_physical_block(current_segno, block_offset)
@@ -883,6 +911,7 @@ class SegmentManager:
         # Reset metadata
         entry.mtime = 0
         entry.age = 0
+        self._seg_epoch = self._seg_epoch + 1
 
         # Add back to the free list if not already present.
         # Guard against double-free by checking membership.

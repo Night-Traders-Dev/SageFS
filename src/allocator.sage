@@ -124,21 +124,27 @@ class AllocationResult:
 ##   Segment type string, e.g. "data_hot" or "node_cold".
 ##   Returns "data_warm" as a safe default for unrecognized temperatures.
 proc map_temperature_to_seg_type(temp: String, is_node: Bool) -> String:
-    var prefix = "data_"
     if is_node:
-        prefix = "node_"
-
+        match temp:
+            case "hot":
+                return "node_hot"
+            case "warm":
+                return "node_warm"
+            case "cold":
+                return "node_cold"
+            default:
+                return "node_warm"
     match temp:
         case "hot":
-            return prefix + "hot"
+            return "data_hot"
         case "warm":
-            return prefix + "warm"
+            return "data_warm"
         case "cold":
-            return prefix + "cold"
+            return "data_cold"
         default:
             # Default to warm — it is the middle ground and least likely
             # to cause pathological GC behavior if classification is wrong.
-            return prefix + "warm"
+            return "data_warm"
 
 # ---------------------------------------------------------------------------
 # BlockAllocator class
