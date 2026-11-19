@@ -106,6 +106,10 @@ class VFS:
         self.next_fd = 0
         self.image_buf = bytes()
         self.blocks_growable = false
+        self._pending_data = bytes()
+        self._pending_addrs = []
+        self._pending_crcs = []
+        self._pending_used = 0
         self.ino_path_cache = {}
         ## Last content-cache key. _invalidate_content() runs on every write,
         ## and str(ino) allocates; sequential writes reuse the same inode.
@@ -229,10 +233,68 @@ class VFS:
             return got
         return bytes(bs)
 
+    ## Buffer one full data block for write-back. Sequential writes produce a
+    ## contiguous physical run, so flush can write the whole run in one call.
+    proc _stage_data_block(self, blk_addr: Int, data: Bytes, off_in_block: Int, crc: Int) -> Bool:
+        let bs: Int = self._init_block_size()
+        if off_in_block != 0 or bytes_len(data) != bs:
+            self._flush_pending_data()
+            self._write_block(blk_addr, data, off_in_block, crc)
+            return true
+        let need: Int = self._pending_used + bs
+        if need > bytes_len(self._pending_data):
+            var cap: Int = bytes_len(self._pending_data) * 2
+            if cap < need:
+                cap = need
+            if cap < 65536:
+                cap = 65536
+            bytes_resize(self._pending_data, cap)
+        bytes_copy_range(self._pending_data, self._pending_used, data, 0, bs)
+        push(self._pending_addrs, blk_addr)
+        push(self._pending_crcs, crc)
+        self._pending_used = need
+        if self._pending_used >= 134217728:
+            self._flush_pending_data()
+        return true
+
+    proc _flush_pending_data(self):
+        if self._pending_used <= 0:
+            return
+        let addrs = self._pending_addrs
+        let bs: Int = self._init_block_size()
+        if self.block_cache != nil and len(dict_keys(self.block_cache)) > 0:
+            var ci: Int = 0
+            while ci < len(addrs):
+                dict_delete(self.block_cache, str(addrs[ci]))
+                ci = ci + 1
+        let crcs = self._pending_crcs
+        var i: Int = 0
+        while i < len(addrs):
+            let run_start: Int = addrs[i]
+            var run_blocks: Int = 1
+            while i + run_blocks < len(addrs) and addrs[i + run_blocks] == run_start + run_blocks:
+                run_blocks = run_blocks + 1
+            let off: Int = i * bs
+            self._write_file_at(run_start * bs, bytes_slice(self._pending_data, off, off + run_blocks * bs))
+            i = i + run_blocks
+        i = 0
+        while i < len(addrs):
+            let crc: Int = crcs[i]
+            if crc >= 0:
+                self._record_csum(addrs[i], bytes(), crc)
+            else:
+                let off: Int = i * bs
+                self._record_csum(addrs[i], bytes_slice(self._pending_data, off, off + bs), -1)
+            i = i + 1
+        self._pending_addrs = []
+        self._pending_crcs = []
+        self._pending_used = 0
+
     ## Read a contiguous span of image data in one operation. Bulk extent reads
     ## used to allocate and copy one 4 KiB Bytes per block, even though extents
     ## describe a contiguous physical run.
     proc _read_span(self, blk_addr: Int, length: Int) -> Bytes:
+        self._flush_pending_data()
         if length <= 0:
             return bytes()
         let bs = self._init_block_size()
@@ -309,6 +371,7 @@ class VFS:
         self.block_cache[key] = data
 
     proc _read_block(self, blk_addr: Int, cache: Bool = true) -> Bytes:
+        self._flush_pending_data()
         let key: String = str(blk_addr)
         if cache and self.block_cache != nil and dict_has(self.block_cache, key):
             return self.block_cache[key]
@@ -399,6 +462,7 @@ class VFS:
             self._cache_block(blk_addr, self._read_block_from_file(blk_addr))
 
     proc _write_block(self, blk_addr: Int, data: Bytes, off_in_block: Int = 0, crc: Int = -1):
+        self._flush_pending_data()
         let cache_key: String = str(blk_addr)
         let was_cached: Bool = self.block_cache != nil and dict_has(self.block_cache, cache_key)
         if was_cached:
@@ -502,6 +566,7 @@ class VFS:
         var blk: Int = self.allocator.allocate_data_physical(temperature)
         if blk < 0 and self.gc != nil and not self._gc_retrying:
             self._gc_retrying = true
+            self._flush_pending_data()
             let reclaimed: Bool = self.gc.run_foreground()
             self._gc_retrying = false
             if reclaimed:
@@ -1510,6 +1575,7 @@ class VFS:
     proc unmount(self) -> Bool:
         if not self.mounted:
             return false
+        self._flush_pending_data()
         if self.extent != nil:
             self.extent.flush()
         self._reap_unlinked()
@@ -2332,7 +2398,7 @@ class VFS:
                         dedup_engine.add_fp(chunk_fp, phys_blk)
 
                 if not dedup_hit:
-                    self._write_block(phys_blk, chunk, chunk_off, chunk_crc)
+                    self._stage_data_block(phys_blk, chunk, chunk_off, chunk_crc)
                 ## Copy-on-write first, and this ordering is load-bearing. A
                 ## copy-on-write is also a fresh allocation, so testing allocated_new
                 ## first recorded the extent with this chunk's length: a 64-byte
@@ -2394,6 +2460,7 @@ class VFS:
     proc run_background_gc(self) -> Bool:
         if self.gc == nil or self._gc_retrying:
             return false
+        self._flush_pending_data()
         return self.gc.run_background()
 
     proc _maybe_run_background_gc(self):
@@ -3164,6 +3231,7 @@ class VFS:
     proc _free_unused(self, candidates: Dict, keep: Dict) -> Int:
         if self.allocator == nil:
             return 0
+        self._flush_pending_data()
         var freed: Int = 0
         for key in dict_keys(candidates):
             if dict_has(keep, key):
