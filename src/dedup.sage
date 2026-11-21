@@ -81,6 +81,7 @@ class DedupEngine:
     proc init(self):
         ## Fixed-size bit array, not a growing Dict. DEDUP_BLOOM_SIZE bits.
         self.bloom_filter = bytes(DEDUP_BLOOM_SIZE / 8)
+        self.fast_bloom = bytes(DEDUP_BLOOM_SIZE / 8)
         self.bloom_set_bits = 0
         self.fingerprints = {}
         self.block_to_fp = {}
@@ -135,13 +136,57 @@ class DedupEngine:
         if self.crc_cache_crc[idx] == crc:
             self.hits = self.hits + 1
             self.total_deduped = self.total_deduped + 1
+            self.last_crc = crc
             return self.crc_cache_addr[idx]
         ## Keep the digest for the caller only on a miss. The write path then
         ## registers that same fingerprint, so recomputing CRC32C walked the
         ## whole block a second time. A hit avoids the string allocation.
         self.last_crc = crc
-        self.last_fp = "fp_" + str(crc)
+        self.last_fp = ""
+        if not self.bloom_test_crc(crc):
+            self.misses = self.misses + 1
+            return -1
+        let fp: String = "fp_" + str(crc)
+        self.last_fp = fp
+        let exact = self.fingerprints[fp]
+        if exact != nil:
+            self.crc_cache_crc[idx] = crc
+            self.crc_cache_addr[idx] = exact
+            self.hits = self.hits + 1
+            self.total_deduped = self.total_deduped + 1
+            return exact
+        self.misses = self.misses + 1
         return -1
+
+    proc bloom_test_crc(self, crc: Int) -> Bool:
+        var k: Int = 0
+        while k < DEDUP_BLOOM_HASHES:
+            let bit: Int = bloom_hash_base(crc, k)
+            let byte_idx: Int = bit / 8
+            let mask: Int = 1 << (bit % 8)
+            if (self.fast_bloom[byte_idx] & mask) == 0:
+                return false
+            k = k + 1
+        return true
+
+    proc bloom_add_crc(self, crc: Int):
+        var k: Int = 0
+        while k < DEDUP_BLOOM_HASHES:
+            let bit: Int = bloom_hash_base(crc, k)
+            let byte_idx: Int = bit / 8
+            self.fast_bloom[byte_idx] = self.fast_bloom[byte_idx] | (1 << (bit % 8))
+            k = k + 1
+
+    proc add_crc(self, crc: Int, block_addr: Int):
+        self.bloom_add_crc(crc)
+        self.add_fp("fp_" + str(crc), block_addr)
+
+    proc note_crc(self, crc: Int, block_addr: Int):
+        if crc < 0:
+            return
+        let idx: Int = crc & (DEDUP_CRC_CACHE_SIZE - 1)
+        self.crc_cache_crc[idx] = crc
+        self.crc_cache_addr[idx] = block_addr
 
     proc bloom_test(self, fp: String) -> Bool:
         ## True means "possibly present". False means definitely absent.

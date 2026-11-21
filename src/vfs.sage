@@ -106,7 +106,9 @@ class VFS:
         self.next_fd = 0
         self.image_buf = bytes()
         self.blocks_growable = false
-        self._pending_data = bytes()
+        self._pending_chunks = []
+        self._pending_chunk = nil
+        self._pending_chunk_used = 0
         self._pending_addrs = []
         self._pending_crcs = []
         self._pending_used = 0
@@ -242,14 +244,17 @@ class VFS:
             self._write_block(blk_addr, data, off_in_block, crc)
             return true
         let need: Int = self._pending_used + bs
-        if need > bytes_len(self._pending_data):
-            var cap: Int = bytes_len(self._pending_data) * 2
-            if cap < need:
-                cap = need
-            if cap < 65536:
-                cap = 65536
-            bytes_resize(self._pending_data, cap)
-        bytes_copy_range(self._pending_data, self._pending_used, data, 0, bs)
+        var chunk = self._pending_chunk
+        if chunk == nil or self._pending_chunk_used + bs > bytes_len(chunk):
+            ## Fixed chunks avoid the realloc-and-copy plus zero-fill of a
+            ## geometrically growing single buffer. A 64 MiB write used to
+            ## allocate and zero 128 MiB and copy the old buffer on every step.
+            chunk = bytes(4194304)
+            self._pending_chunk = chunk
+            self._pending_chunk_used = 0
+            push(self._pending_chunks, chunk)
+        bytes_copy_range(chunk, self._pending_chunk_used, data, 0, bs)
+        self._pending_chunk_used = self._pending_chunk_used + bs
         push(self._pending_addrs, blk_addr)
         push(self._pending_crcs, crc)
         self._pending_used = need
@@ -261,31 +266,58 @@ class VFS:
         if self._pending_used <= 0:
             return
         let addrs = self._pending_addrs
+        let chunks = self._pending_chunks
         let bs: Int = self._init_block_size()
         if self.block_cache != nil and len(dict_keys(self.block_cache)) > 0:
-            var ci: Int = 0
-            while ci < len(addrs):
-                dict_delete(self.block_cache, str(addrs[ci]))
-                ci = ci + 1
+            if len(addrs) >= 256:
+                self.block_cache = {}
+            else:
+                var ci: Int = 0
+                while ci < len(addrs):
+                    dict_delete(self.block_cache, str(addrs[ci]))
+                    ci = ci + 1
         let crcs = self._pending_crcs
+        let blocks_per_chunk: Int = 4194304 / bs
         var i: Int = 0
         while i < len(addrs):
             let run_start: Int = addrs[i]
             var run_blocks: Int = 1
             while i + run_blocks < len(addrs) and addrs[i + run_blocks] == run_start + run_blocks:
                 run_blocks = run_blocks + 1
-            let off: Int = i * bs
-            self._write_file_at(run_start * bs, bytes_slice(self._pending_data, off, off + run_blocks * bs))
+            var done: Int = 0
+            while done < run_blocks:
+                let gi: Int = i + done
+                let chunk_idx: Int = int(gi / blocks_per_chunk)
+                let chunk_off: Int = (gi % blocks_per_chunk) * bs
+                var sub: Int = run_blocks - done
+                let room: Int = int((4194304 - chunk_off) / bs)
+                if sub > room:
+                    sub = room
+                let chunk = chunks[chunk_idx]
+                let chunk_end: Int = chunk_off + sub * bs
+                if chunk_off == 0 and chunk_end == bytes_len(chunk):
+                    self._write_file_at((run_start + done) * bs, chunk)
+                else:
+                    self._write_file_at((run_start + done) * bs, bytes_slice(chunk, chunk_off, chunk_end))
+                done = done + sub
             i = i + run_blocks
+        let dedup_engine = self.dedup
         i = 0
         while i < len(addrs):
             let crc: Int = crcs[i]
             if crc >= 0:
                 self._record_csum(addrs[i], bytes(), crc)
+                if dedup_engine != nil and dedup_engine.fingerprint_algo == dedup_module.DEDUP_FP_FAST:
+                    dedup_engine.add_crc(crc, addrs[i])
             else:
-                let off: Int = i * bs
-                self._record_csum(addrs[i], bytes_slice(self._pending_data, off, off + bs), -1)
+                let chunk_idx: Int = int(i / blocks_per_chunk)
+                let chunk_off: Int = (i % blocks_per_chunk) * bs
+                let chunk = chunks[chunk_idx]
+                self._record_csum(addrs[i], bytes_slice(chunk, chunk_off, chunk_off + bs), -1)
             i = i + 1
+        self._pending_chunks = []
+        self._pending_chunk = nil
+        self._pending_chunk_used = 0
         self._pending_addrs = []
         self._pending_crcs = []
         self._pending_used = 0
@@ -1572,13 +1604,21 @@ class VFS:
                 self._free_unused(candidates, keep)
             self.inode.delete_inode(ino)
 
-    proc unmount(self) -> Bool:
-        if not self.mounted:
+    ## _flush_metadata — Flush data and metadata into the image window.
+    ##
+    ## This is the part unmount and fsync share. It deliberately does not write
+    ## the window back to the backing file or fsync it: unmount wants the same
+    ## sequence, and fsync has to be able to report a failure before claiming
+    ## the data is durable. `reap` is false for fsync because a mounted volume
+    ## may still gain a link to an unlinked inode through an open descriptor.
+    proc _flush_metadata(self, reap: Bool = false) -> Bool:
+        if self.sb == nil:
             return false
         self._flush_pending_data()
         if self.extent != nil:
             self.extent.flush()
-        self._reap_unlinked()
+        if reap:
+            self._reap_unlinked()
         self._persist_all()
         if self.sb.image_size <= 0:
             self.sb.image_size = bytes_len(self.image_buf)
@@ -1605,10 +1645,10 @@ class VFS:
                 self.sb.version_minor = superblock.SAGEFS_VERSION_MINOR
 
         ## Write the segment validity bitmap back out, after all allocation has
-        ## finished for this mount. The next mount reads it in mount() and will
-        ## not hand these blocks to anything else. A bitmap that cannot be
-        ## written leaves the previous one in place, which is stale rather than
-        ## correct -- so say so rather than failing the unmount over it.
+        ## finished. The next mount reads it in mount() and will not hand these
+        ## blocks to anything else. A bitmap that cannot be written leaves the
+        ## previous one in place, which is stale rather than correct -- so say so
+        ## rather than failing over it.
         if self.sit_loaded and self.segment != nil:
             let bs_u = self._init_block_size()
             let sit_written = self.segment.save_sit(self.image_buf, self.sb.sit_start_blk, bs_u, self.image_path)
@@ -1655,21 +1695,66 @@ class VFS:
             bytes_set(self.image_buf, mirror_off + i, bytes_get(sb_bytes, i))
             i = i + 1
         ## Region entries live outside the metadata window and are cached in
-        ## memory; unmount is where that cache reaches the image.
+        ## memory; this is where that cache reaches the image window.
         if self.csum_region_cache != nil:
             self.csum_region_cache.flush()
-        self.mounted = false
-        self.fds = []
-        self.next_fd = 0
+        return true
+
+    ## _flush_image — Write the image window and fsync the backing file.
+    proc _flush_image(self) -> Bool:
         ## write_image() truncates to the length it is given, which with a bounded
         ## window would delete every data block past the metadata region on every
         ## unmount. write_at() leaves the file length alone.
         if not imgio._is_block_device(self.image_path):
-            self._write_file_at(0, self.image_buf)
+            let put: Int = self._write_file_at(0, self.image_buf)
+            if put != bytes_len(self.image_buf):
+                return false
         else:
-            imgio.write_image(self.image_path, self.image_buf)
+            if not imgio.write_image(self.image_path, self.image_buf):
+                return false
+
+        var fd: Int = self._image_file_fd()
+        if fd < 0:
+            ## Block devices have no persistent ranged descriptor in the VFS.
+            ## fsync still needs an fd open for writing on some kernels, so open
+            ## one just for the flush and close it again.
+            fd = fileio.open_rdw(self.image_path)
+            if fd < 0:
+                return false
+            let ok: Bool = fileio.fsync(fd)
+            fileio.close(fd)
+            return ok
+        return fileio.fsync(fd)
+
+    ## sync — Flush deferred data, metadata and the backing store.
+    proc sync(self) -> Bool:
+        if not self.mounted:
+            return false
+        if not self._flush_metadata(false):
+            return false
+        return self._flush_image()
+
+    ## fsync — Flush one open descriptor's filesystem state.
+    ##
+    ## SageFS commits metadata at filesystem granularity, so fsync(fd) is the
+    ## same durability operation as sync(); the descriptor is still validated so
+    ## a closed fd cannot claim success.
+    proc fsync(self, fd: Int) -> Bool:
+        if fd < 0 or fd >= len(self.fds) or self.fds[fd] == nil:
+            return false
+        return self.sync()
+
+    proc unmount(self) -> Bool:
+        if not self.mounted:
+            return false
+        var ok: Bool = self._flush_metadata(true)
+        self.mounted = false
+        self.fds = []
+        self.next_fd = 0
+        if ok:
+            ok = self._flush_image()
         self._close_image_fd()
-        return true
+        return ok
 
     proc _bytes_to_hex(self, buf: Bytes) -> String:
         let n = bytes_len(buf)
@@ -1973,6 +2058,14 @@ class VFS:
             return false
         if self.extent != nil:
             self.extent.flush()
+        ## Opportunistic background collection. There is no worker thread or
+        ## idle loop, so "background" means "after a write stream has finished,
+        ## not on the allocation failure path". Checking the threshold on every
+        ## 4 KiB write cost a method call and a free-segment scan per block while
+        ## the volume was well above the watermark; a descriptor close is the
+        ## natural point to tick the collector instead. Allocation failure still
+        ## runs foreground GC immediately.
+        self._maybe_run_background_gc()
         self.fds[fd] = nil
         ## Return the freed slot to the allocator.
         ##
@@ -2111,6 +2204,7 @@ class VFS:
         let dedup_engine = self.dedup
         let extent_tree = self.extent
         let inode_mgr = self.inode
+        let allocator = self.allocator
         let inode_obj = inode_mgr.get_inode(fd_ino)
         if inode_obj == nil:
             return -1
@@ -2292,13 +2386,8 @@ class VFS:
                     ## bloom filter. If the cache misses, fall back to the
                     ## exact table (the cache is direct-mapped and evicts).
                     var existing_addr: Int = dedup_engine.check_block(fingerprint_src)
-                    if existing_addr < 0:
-                        ## check_block() already hashed these exact bytes; reuse
-                        ## that fingerprint instead of walking the block again.
-                        if dedup_engine.fingerprint_algo == dedup_module.DEDUP_FP_FAST:
-                            dedup_fp = dedup_engine.last_fp
-                        else:
-                            dedup_fp = dedup_engine.compute_fingerprint(fingerprint_src)
+                    if existing_addr < 0 and dedup_engine.fingerprint_algo != dedup_module.DEDUP_FP_FAST:
+                        dedup_fp = dedup_engine.compute_fingerprint(fingerprint_src)
                         existing_addr = dedup_engine.check_fp(dedup_fp)
                     dedup_checked = true
                     if chunk_len == bs and dedup_engine.fingerprint_algo == dedup_module.DEDUP_FP_FAST:
@@ -2311,13 +2400,18 @@ class VFS:
                         dedup_engine.inc_ref(existing_addr, true)
 
                 if phys_blk < 0:
-                    phys_blk = self._alloc_data_block("warm")
+                    phys_blk = allocator.allocate_data_physical("warm")
+                    if phys_blk < 0:
+                        phys_blk = self._alloc_data_block("warm")
                     if phys_blk < 0:
                         failed = true
                         break
                     allocated_new = true
                     if dedup_checked:
-                        dedup_engine.add_fp(dedup_fp, phys_blk)
+                        if dedup_engine.fingerprint_algo == dedup_module.DEDUP_FP_FAST:
+                            dedup_engine.note_crc(chunk_crc, phys_blk)
+                        else:
+                            dedup_engine.add_fp(dedup_fp, phys_blk)
 
                 ## Copy-on-write, before anything is written and before any
                 ## sharing decision, because both of the steps below assume the
@@ -2374,10 +2468,14 @@ class VFS:
                     ## Hash once: the check and the registration below both need
                     ## the same fingerprint, and hashing a block walks all 4096
                     ## bytes in the interpreter.
-                    let chunk_fp: String = dedup_engine.compute_fingerprint(chunk)
+                    var chunk_fp: String = ""
+                    var existing_addr: Int = -1
                     if dedup_engine.fingerprint_algo == dedup_module.DEDUP_FP_FAST:
+                        existing_addr = dedup_engine.check_block(chunk)
                         chunk_crc = dedup_engine.last_crc
-                    let existing_addr = dedup_engine.check_fp(chunk_fp)
+                    else:
+                        chunk_fp = dedup_engine.compute_fingerprint(chunk)
+                        existing_addr = dedup_engine.check_fp(chunk_fp)
                     if existing_addr >= 0 and existing_addr != phys_blk:
                         ## This allocation was made to hold content that turns out
                         ## to exist already, so hand it back rather than writing to
@@ -2395,7 +2493,10 @@ class VFS:
                         dedup_engine.inc_ref(existing_addr, true)
                         dedup_hit = true
                     else:
-                        dedup_engine.add_fp(chunk_fp, phys_blk)
+                        if dedup_engine.fingerprint_algo == dedup_module.DEDUP_FP_FAST:
+                            dedup_engine.note_crc(chunk_crc, phys_blk)
+                        else:
+                            dedup_engine.add_fp(chunk_fp, phys_blk)
 
                 if not dedup_hit:
                     self._stage_data_block(phys_blk, chunk, chunk_off, chunk_crc)
@@ -2446,17 +2547,11 @@ class VFS:
                 self._content_key = content_key
             dict_delete(content_cache, content_key)
         f.pos = fd_pos + written
-        ## Opportunistic background collection. There is no worker thread or
-        ## idle loop in this runtime, so "background" means "after a write has
-        ## already completed, not on the allocation failure path". The threshold
-        ## keeps it from running while the volume has room, and relocation here
-        ## is the same code the foreground path uses.
-        self._maybe_run_background_gc()
         return written
 
     ## Run one cost-benefit collection step if the free-segment level is below
     ## the background threshold. Public so a caller with an idle moment can tick
-    ## the collector; write() calls it after completing a write.
+    ## the collector; close() calls it after a write stream ends.
     proc run_background_gc(self) -> Bool:
         if self.gc == nil or self._gc_retrying:
             return false

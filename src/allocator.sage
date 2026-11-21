@@ -229,10 +229,10 @@ class BlockAllocator:
     ## Returns the physical block address, or -1 on failure.
     proc allocate_data_physical(self, temperature: String) -> Int:
         let seg_type = map_temperature_to_seg_type(temperature, false)
-        let cached = self.get_preallocated(seg_type)
+        let cache = self.prealloc_cache[seg_type]
         var physical_blk = -1
-        if cached != nil:
-            physical_blk = cached["physical_blk"]
+        if cache != nil and len(cache) > 0:
+            physical_blk = pop(cache)["physical_blk"]
         else:
             try:
                 physical_blk = self.seg_mgr.allocate_block_addr(seg_type)

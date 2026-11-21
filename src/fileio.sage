@@ -66,6 +66,14 @@ proc close(fd: Int):
     if fd >= 0:
         ffi.call(libc_handle, "close", "int", [fd])
 
+## ffio_fsync — Flush a descriptor's dirty data and metadata to stable storage.
+## Returns true only when the kernel reports success; a closed or invalid
+## descriptor makes fsync(2) fail with EBADF, and that must not look durable.
+proc fsync(fd: Int) -> Bool:
+    if fd < 0 or not init():
+        return false
+    return ffi.call(libc_handle, "fsync", "int", [fd]) == 0
+
 ## ffio_seek — lseek(2) to an absolute offset. Returns the new offset, or -1.
 proc seek(fd: Int, offset: Int) -> Int:
     if not init():

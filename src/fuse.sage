@@ -458,11 +458,13 @@ proc on_op_access(fs: vfs.VFS, ino: Int, args: Dict) -> Int:
 proc on_op_flush(fs: vfs.VFS, ino: Int) -> Int:
     return 0
 
-## on_op_fsync — FUSE FSYNC handler. _persist_all writes the dirty inodes and
-## directories back to the image, which is what fsync has to mean here.
+## on_op_fsync — FUSE FSYNC handler. A successful return means the file's data
+## and metadata, and the filesystem state that names them, reached the backing
+## store. _persist_all alone only wrote inode and directory metadata.
 proc on_op_fsync(fs: vfs.VFS, ino: Int) -> Int:
-    fs._persist_all()
-    return 0
+    if fs.sync():
+        return 0
+    return -5
 
 ## on_op_read — FUSE READ handler
 proc on_op_read(fs: vfs.VFS, ino: Int, offset: Int, size: Int) -> Bytes:
