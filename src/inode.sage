@@ -173,12 +173,12 @@ class SageFSInode:
         ## Inline data buffer — empty until explicitly populated
         self.inline_data = ""
 
-        ## Direct block pointers — initialise all 923 slots to -1 (free)
+        ## Direct block pointers are a legacy addressing scheme: the VFS stores
+        ## file data through the extent tree, and serialize() never writes these
+        ## slots. Filling 923 entries for every inode was pure construction and
+        ## GC cost on create; allocate them only if the legacy accessors are
+        ## actually used.
         self.direct_ptrs = []
-        var i: Int = 0
-        while i < MAX_DIRECT_PTRS:
-            push(self.direct_ptrs, -1)
-            i = i + 1
 
         ## Single- and double-indirect pointers (unallocated)
         self.indirect_ptr = -1
@@ -271,12 +271,22 @@ class SageFSInode:
     # Block pointer management
     # -------------------------------------------------------------------------
 
+    proc _ensure_direct_ptrs(self):
+        if len(self.direct_ptrs) == MAX_DIRECT_PTRS:
+            return
+        self.direct_ptrs = []
+        var i: Int = 0
+        while i < MAX_DIRECT_PTRS:
+            push(self.direct_ptrs, -1)
+            i = i + 1
+
     proc add_block_ptr(self, block_addr: Int) -> Int:
         ## Append a block address to the first free slot in the direct
         ## pointer array.
         ##
         ## Returns the slot index on success, or -1 if all MAX_DIRECT_PTRS
         ## slots are occupied (caller should allocate an indirect block).
+        self._ensure_direct_ptrs()
         var idx: Int = 0
         while idx < MAX_DIRECT_PTRS:
             if self.direct_ptrs[idx] == -1:
@@ -293,6 +303,7 @@ class SageFSInode:
             return -1
         if index >= MAX_DIRECT_PTRS:
             return -1
+        self._ensure_direct_ptrs()
         return self.direct_ptrs[index]
 
     proc remove_block_ptr(self, index: Int):
@@ -300,12 +311,14 @@ class SageFSInode:
         ## it to -1 (unallocated sentinel).
         if index >= 0:
             if index < MAX_DIRECT_PTRS:
+                self._ensure_direct_ptrs()
                 if self.direct_ptrs[index] != -1:
                     self.direct_ptrs[index] = -1
                     self.blocks = self.blocks - 1
 
     proc count_block_ptrs(self) -> Int:
         ## Count the number of allocated (non-free) direct block pointers.
+        self._ensure_direct_ptrs()
         var count: Int = 0
         var idx: Int = 0
         while idx < MAX_DIRECT_PTRS:

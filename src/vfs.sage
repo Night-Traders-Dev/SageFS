@@ -302,11 +302,22 @@ class VFS:
                 done = done + sub
             i = i + run_blocks
         let dedup_engine = self.dedup
+        ## Whole-batch checksum entries can be recorded without a method call
+        ## and several field lookups per 4 KiB. Only valid when the batch CRC
+        ## is the same CRC32C the region stores; other algorithms still need
+        ## record() to hash the bytes.
+        var csum_bulk: Bool = false
+        if self.sb != nil and self.sb.checksum_algo == checksum.CHECKSUM_CRC32C:
+            let csum_region = self._csum_region()
+            if csum_region != nil:
+                csum_region.set_many(addrs, crcs)
+                csum_bulk = true
         i = 0
         while i < len(addrs):
             let crc: Int = crcs[i]
             if crc >= 0:
-                self._record_csum(addrs[i], bytes(), crc)
+                if not csum_bulk:
+                    self._record_csum(addrs[i], bytes(), crc)
                 if dedup_engine != nil and dedup_engine.fingerprint_algo == dedup_module.DEDUP_FP_FAST:
                     dedup_engine.add_crc(crc, addrs[i])
             else:
@@ -402,8 +413,13 @@ class VFS:
                 dict_delete(self.block_cache, dict_keys(self.block_cache)[0])
         self.block_cache[key] = data
 
-    proc _read_block(self, blk_addr: Int, cache: Bool = true) -> Bytes:
-        self._flush_pending_data()
+    proc _read_block(self, blk_addr: Int, cache: Bool = true, flush_pending: Bool = true) -> Bytes:
+        ## Metadata tree reads pass flush_pending=false: B-tree nodes live in
+        ## node segments and can never alias a staged data block, so flushing
+        ## the data write-back buffer for every tree descent only turns one
+        ## 4 KiB write into a disk write plus a fresh 4 MiB chunk allocation.
+        if flush_pending:
+            self._flush_pending_data()
         let key: String = str(blk_addr)
         if cache and self.block_cache != nil and dict_has(self.block_cache, key):
             return self.block_cache[key]
@@ -1599,9 +1615,10 @@ class VFS:
         for ino in doomed:
             if self.extent != nil:
                 let candidates: Dict = self._block_set_in(ino, 0, 0x7FFFFFFF)
-                self.extent._delete_extents(ino)
-                let keep: Dict = self._block_set_excluding(ino)
-                self._free_unused(candidates, keep)
+                if len(dict_keys(candidates)) > 0:
+                    self.extent._delete_extents(ino)
+                    let keep: Dict = self._block_set_excluding(ino)
+                    self._free_unused(candidates, keep)
             self.inode.delete_inode(ino)
 
     ## _flush_metadata — Flush data and metadata into the image window.
@@ -1832,10 +1849,14 @@ class VFS:
         ## refusal. It does not lift the ceiling -- directory entries need their
         ## own index for that -- but a caller that is told "no" still has its
         ## file, whereas one that is told "yes" and loses the name does not.
-        let entries = self.dir.read_dir()
+        let parent_dir = self._get_dir(parent_ino)
+        if parent_dir == nil:
+            return false
         ## Same 2-byte header and per-entry encoding _save_dir() writes:
         ## 4 bytes of ino, 2 of name length, 1 of file type, then the name.
-        let need = 2 + len(entries) * (7 + len(name)) + 2
+        ## count() avoids materialising the whole listing for every create;
+        ## read_dir() allocated one array entry per existing file each time.
+        let need = 2 + parent_dir.count() * (7 + len(name)) + 2
         let hex_len = 2 * need
         if hex_len <= inode_module.INLINE_DATA_MAX:
             return true
@@ -2099,8 +2120,7 @@ class VFS:
         let to_read: Int = size
         if to_read > avail:
             to_read = avail
-        let result: Bytes = bytes(to_read)
-        bytes_copy_range(result, 0, data, f.pos, to_read)
+        let result: Bytes = bytes_slice(data, f.pos, f.pos + to_read)
         f.pos = f.pos + to_read
         return result
 
@@ -2976,9 +2996,13 @@ class VFS:
         if deletable:
             if self.extent != nil:
                 let candidates: Dict = self._block_set_in(target_ino, 0, 0x7FFFFFFF)
-                self.extent._delete_extents(target_ino)
-                let keep: Dict = self._block_set_excluding(target_ino)
-                self._free_unused(candidates, keep)
+                ## Empty files have nothing to free, and _block_set_excluding()
+                ## walks every inode's extent map plus every snapshot. Unlinking
+                ## a directory full of empty files paid that full scan per file.
+                if len(dict_keys(candidates)) > 0:
+                    self.extent._delete_extents(target_ino)
+                    let keep: Dict = self._block_set_excluding(target_ino)
+                    self._free_unused(candidates, keep)
             if self.inode.get_inode(target_ino) != nil:
                 self.inode.delete_inode(target_ino)
         if was_dir:
@@ -3136,7 +3160,70 @@ class VFS:
         ## surviving data was not merely misplaced, it was unreachable.
         ##
         ## Sparse regions read as zeroes, which is what a hole means.
+        ## One extent covering the whole file from offset zero needs no
+        ## assembly at all. Returning the span directly avoids allocating and
+        ## zeroing a second size-byte buffer only to copy the first one into it.
+        if not self.verify_on_read and size > 0 and extents[0].file_offset == 0:
+            ## A file whose extents tile a contiguous physical run needs no
+            ## assembly. This covers the sequential case even when the extent
+            ## cap split it into 1 MiB records: the slope down from the first
+            ## extent's block address to its file offset stays constant across
+            ## every record. Returning the span directly avoids allocating and
+            ## zeroing a size-byte result only to copy the span into it.
+            let base_block: Int = extents[0].block_addr
+            let base_slope: Int = base_block * bs
+            var logical: Int = 0
+            var contiguous: Bool = true
+            for ext in extents:
+                if ext.file_offset != logical or ext.block_addr * bs - ext.file_offset != base_slope:
+                    contiguous = false
+                    break
+                logical = logical + ext.length
+            if contiguous and logical >= size:
+                return self._read_span(base_block, size)
         let result: Bytes = bytes(size)
+        ## A file written in 4 KiB random order still lives in a compact
+        ## physical range: the allocator hands out blocks in allocation order,
+        ## not file order. Reading each extent's block separately called into
+        ## the image once per 4 KiB, which made materialising a 16 MiB file
+        ## with 4096 extents take longer than reading 128 MiB in one span.
+        ## When all the extents fit in a bounded physical window, read that
+        ## window once and place each extent from it.
+        if not self.verify_on_read and len(extents) > 8:
+            var min_blk: Int = extents[0].block_addr
+            var max_end: Int = min_blk
+            for ext in extents:
+                let ext_end: Int = ext.block_addr + int((ext.length + bs - 1) / bs)
+                if ext.block_addr < min_blk:
+                    min_blk = ext.block_addr
+                if ext_end > max_end:
+                    max_end = ext_end
+            let span_bytes: Int = (max_end - min_blk) * bs
+            ## Do not turn a sparse or widely fragmented file into one giant
+            ## physical read. The window has to be comparable to the file
+            ## itself to be worth it.
+            if span_bytes > 0 and span_bytes <= size * 2 + 1048576 and span_bytes <= 268435456:
+                let phys: Bytes = self._read_span(min_blk, span_bytes)
+                for ext in extents:
+                    var remaining: Int = ext.length
+                    var dst: Int = ext.file_offset
+                    var src: Int = (ext.block_addr - min_blk) * bs
+                    while remaining > 0:
+                        if dst >= size:
+                            break
+                        var take: Int = remaining
+                        if dst + take > size:
+                            take = size - dst
+                        var copy_len: Int = take
+                        if src + copy_len > bytes_len(phys):
+                            copy_len = bytes_len(phys) - src
+                        if copy_len <= 0:
+                            break
+                        bytes_copy_range(result, dst, phys, src, copy_len)
+                        remaining = remaining - take
+                        dst = dst + take
+                        src = src + take
+                return result
         for ext in extents:
             ## ext.length is a byte count, not a block count. This loop used to
             ## iterate ext.length times and step the *block number* by one each
@@ -3191,6 +3278,20 @@ class VFS:
         return result
 
     proc read_inode_data(self, ino: Int) -> Bytes:
+        ## Cached content is authoritative: every path that changes an inode's
+        ## content invalidates this entry. Checking it before the inode lookup
+        ## and inline test keeps the common repeated-read case to one dictionary
+        ## probe, and reusing the cached key avoids allocating str(ino) twice on
+        ## every 4 KiB read.
+        var content_key: String = ""
+        if self.content_cache != nil:
+            if self._content_key_ino != ino:
+                self._content_key_ino = ino
+                self._content_key = str(ino)
+            content_key = self._content_key
+            let hit = self.content_cache[content_key]
+            if hit != nil and bytes_len(hit) > 0:
+                return hit
         let inode_obj = self.inode.get_inode(ino)
         if inode_obj == nil:
             return bytes()
@@ -3201,10 +3302,6 @@ class VFS:
             ## the file came back short. One persisted field, two conventions.
             let raw: Bytes = self._hex_to_bytes(inode_obj.get_inline_data())
             return self._decode_inline_payload(inode_obj, raw)
-        if self.content_cache != nil and dict_has(self.content_cache, str(ino)):
-            let hit = self.content_cache[str(ino)]
-            if bytes_len(hit) > 0:
-                return hit
         let result: Bytes = self._read_extent_data(self.extent, ino, inode_obj.size)
         if self.content_cache != nil:
             ## Bound it, so a workload touching many inodes cannot grow it without
@@ -3213,7 +3310,7 @@ class VFS:
             ## being called on every write.
             if len(dict_keys(self.content_cache)) >= 256:
                 dict_delete(self.content_cache, dict_keys(self.content_cache)[0])
-            self.content_cache[str(ino)] = result
+            self.content_cache[content_key] = result
         return result
 
     ## Map every block an inode's extents name whose file offset falls in
@@ -3616,7 +3713,9 @@ class VFS:
         self._write_block(blk, data)
 
     proc read_block(self, blk: Int) -> Bytes:
-        return self._read_block(blk)
+        ## BTreeEngine's only entry point for node reads. Pending file data is
+        ## still flushed by the data read paths that need it, not here.
+        return self._read_block(blk, true, false)
 
     proc alloc_block(self) -> Int:
         let alloc = self.allocator.allocate_node_block("warm")

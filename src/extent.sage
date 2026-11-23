@@ -7,6 +7,12 @@ import btree
 ## backed by a B+ tree via BTreeEngine.
 
 let MAX_EXTENT_LEN: Int = 1048576
+## Pending extent records are operations the write path has already accepted
+## but not yet folded into the B+ tree. Flushing every 4096 entries put a
+## whole B-tree descent per record on the 4097th 4 KiB write of a random
+## workload, even though no caller had asked for durability yet. Bound the
+## batch by memory instead; fsync and close still flush it in full.
+let PENDING_EXTENT_LIMIT: Int = 65536
 let EXTENT_ITEM: Int = 12
 
 class Extent:
@@ -254,55 +260,78 @@ class ExtentTree:
         return item.key.object_id == ino and item.key.type == EXTENT_ITEM
 
     ## Collect all extents for the given inode.
+    ## Walk the leaves from an inode's first extent, collecting either the
+    ## decoded extents or their keys.
+    ##
+    ## The previous implementation called _search_ge() once per extent. Each of
+    ## those descends from the root, allocates a BTreeKey and a SearchGeResult,
+    ## and then throws the path away -- so materialising a 4096-extent file cost
+    ## 4096 root-to-leaf walks. Keep the descent path instead and step across
+    ## leaves, which visits each leaf in the inode's key range once.
+    proc _scan_inode(self, ino: Int, want_extents: Bool):
+        var out = []
+        if self.btree.root_block == 0:
+            return out
+        let key = self._key(ino, 0)
+        var path = []
+        var node = self.btree.read_node(self.btree.root_block)
+        while not node.is_leaf:
+            if len(node.pointers) == 0:
+                return out
+            var idx = node.search(key)
+            if idx >= node.num_items:
+                idx = node.num_items - 1
+            elif idx > 0 and node.pointers[idx].key.compare(key) > 0:
+                idx = idx - 1
+            if idx < 0 or idx >= len(node.pointers):
+                return out
+            push(path, [node, idx])
+            node = self.btree.read_node(node.pointers[idx].block_addr)
+        var idx = node.search(key)
+        while node != nil:
+            while idx < node.num_items:
+                let item = node.items[idx]
+                if item.key.object_id > ino:
+                    return out
+                if item.key.object_id == ino and item.key.type == EXTENT_ITEM:
+                    if want_extents:
+                        let ext = extent_from_bytes(self._read_data(node, item))
+                        if ext != nil:
+                            push(out, ext)
+                    else:
+                        push(out, item.key)
+                idx = idx + 1
+            ## The current leaf is exhausted. Move to the next sibling at the
+            ## deepest level that has one, then descend its left spine.
+            node = nil
+            while len(path) > 0:
+                let level: Int = len(path) - 1
+                let parent = path[level][0]
+                let next_idx: Int = path[level][1] + 1
+                if next_idx < parent.num_items:
+                    path[level][1] = next_idx
+                    var nxt = self.btree.read_node(parent.pointers[next_idx].block_addr)
+                    while not nxt.is_leaf:
+                        if len(nxt.pointers) == 0:
+                            nxt = nil
+                            break
+                        push(path, [nxt, 0])
+                        nxt = self.btree.read_node(nxt.pointers[0].block_addr)
+                    if nxt != nil:
+                        node = nxt
+                        idx = 0
+                    break
+                pop(path)
+        return out
+
     proc _collect_extents(self, ino: Int):
         self.flush()
-        var result = []
-        var cur_offset: Int = 0
-
-        while true:
-            let sgr = self._search_ge(self._key(ino, cur_offset))
-            if sgr == nil:
-                break
-            let leaf = sgr.leaf
-            let idx = sgr.idx
-
-            let item = leaf.items[idx]
-            if item.key.object_id != ino or item.key.type != EXTENT_ITEM:
-                break
-
-            let ext = extent_from_bytes(self._read_data(leaf, item))
-            push(result, ext)
-
-            let next_off = ext.end_offset()
-            if next_off <= cur_offset:
-                cur_offset = cur_offset + 1
-            else:
-                cur_offset = next_off
-
-        return result
+        return self._scan_inode(ino, true)
 
     ## Delete all extents for the given inode from the B-tree.
     proc _delete_extents(self, ino: Int):
         self.flush()
-        var keys = []
-        var cur_offset: Int = 0
-        while true:
-            let sgr = self._search_ge(self._key(ino, cur_offset))
-            if sgr == nil:
-                break
-            let leaf = sgr.leaf
-            let idx = sgr.idx
-            let item = leaf.items[idx]
-            if item.key.object_id != ino or item.key.type != EXTENT_ITEM:
-                break
-            push(keys, item.key)
-            let ext = extent_from_bytes(self._read_data(leaf, item))
-            let next_off = ext.end_offset()
-            if next_off <= cur_offset:
-                cur_offset = cur_offset + 1
-            else:
-                cur_offset = next_off
-
+        let keys = self._scan_inode(ino, false)
         for k in keys:
             self.btree.delete(k)
 
@@ -381,7 +410,7 @@ class ExtentTree:
             self.pending_unaligned[pending_key] = true
         let next_count: Int = self.pending_count + 1
         self.pending_count = next_count
-        if next_count >= 4096:
+        if next_count >= PENDING_EXTENT_LIMIT:
             self.flush()
         return true
 

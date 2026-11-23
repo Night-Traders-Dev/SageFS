@@ -178,6 +178,53 @@ class CsumRegion:
         write_le32_at(self._cache_data, off - block_start, checksum & 0xFFFFFFFF)
         self._cache_dirty = true
 
+    ## set_many — Record checksums for a batch of blocks.
+    ##
+    ## The write path has the CRCs for a whole pending batch in an array, and
+    ## calling set() once per 4 KiB meant a method dispatch, several field
+    ## lookups and a region-block bounds check per block. The expensive part,
+    ## loading and flushing region blocks, is already batched by the cache; do
+    ## the rest in one traversal with the region geometry hoisted out of the
+    ## loop. Negative entries are skipped, matching set()'s use of -1 as
+    ## "checksum not computed".
+    proc set_many(self, blocks: Array, checksums: Array):
+        if not self.present():
+            return
+        let start_blk: Int = self.start_blk
+        let bs: Int = self.block_size
+        let start_byte: Int = start_blk * bs
+        let region_end: Int = start_byte + self.region_blocks * bs
+        let buf: Bytes = self.buf
+        let buf_len: Int = bytes_len(buf)
+        let use_file: Bool = self.path != ""
+        var cache_data: Bytes = self._cache_data
+        var cache_idx: Int = self._cache_idx
+        var i: Int = 0
+        while i < len(blocks):
+            let block: Int = blocks[i]
+            let crc: Int = checksums[i]
+            if crc >= 0 and block >= 0 and block < start_blk:
+                let off: Int = start_byte + block * CSUM_REGION_ENTRY
+                if off + CSUM_REGION_ENTRY <= buf_len:
+                    write_le32_at(buf, off, crc & 0xFFFFFFFF)
+                elif use_file and off >= start_byte and off + CSUM_REGION_ENTRY <= region_end:
+                    let rel: Int = off - start_byte
+                    let idx: Int = int(rel / bs)
+                    if idx != cache_idx:
+                        self.flush()
+                        let block_start: Int = start_byte + idx * bs
+                        let got: Bytes = self._read_at(block_start, bs)
+                        if bytes_len(got) < bs:
+                            bytes_resize(got, bs)
+                        cache_data = got
+                        cache_idx = idx
+                        self._cache_data = got
+                        self._cache_idx = idx
+                        self._cache_dirty = false
+                    write_le32_at(cache_data, rel % bs, crc & 0xFFFFFFFF)
+                    self._cache_dirty = true
+            i = i + 1
+
     ## record — Compute and store the checksum of a block already written to buf.
     ##
     ## `block_data` lets a caller that just assembled the full block pass it in,
