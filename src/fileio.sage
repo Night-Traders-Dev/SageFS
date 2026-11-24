@@ -1,14 +1,11 @@
 ## ffio.sage — low-level file I/O through FFI.
 ##
-## The FFI passes at most three arguments to a C function, and a buffer argument
-## has to be a mem_alloc pointer rather than a Bytes. Passing a Bytes matches no
-## specialisation: the call returns nil and the byte count is silently lost.
-## That is not a limitation worth working around once, so the pattern lives here
-## and everything above it calls these.
-##
-## This module deliberately knows nothing about filesystems. It opens, reads,
-## writes, seeks and closes. imgio builds image access on it; fuse builds the
-## /dev/fuse loop on it. Neither depends on the other.
+## Buffer arguments are passed to libc as Bytes directly. The FFI hands the
+## callee the Bytes backing storage, so read(2)/write(2) do not need a staging
+## mem_alloc block or a second copy. This module deliberately knows nothing
+## about filesystems. It opens, reads, writes, seeks and closes. imgio builds
+## image access on it; fuse builds the /dev/fuse loop on it. Neither depends on
+## the other.
 
 import ffi
 
@@ -105,51 +102,14 @@ proc read(fd: Int, buf: Bytes) -> Int:
     let cap: Int = bytes_len(buf)
     if cap <= 0:
         return 0
-    let ptr = mem_alloc(cap)
-    if ptr == nil:
-        return 0
-    let got: Int = ffi.call(libc_handle, "read", "int", [fd, ptr, cap])
-    if got > 0:
-        let n: Int = got
-        if n > cap:
-            n = cap
-        ## One memcpy instead of one mem_read per byte.
-        ##
-        ## This used to loop `while i < n: buf[i] = mem_read(ptr, i, "byte")`, which
-        ## made reading a large image cost one interpreted FFI round trip per byte.
-        ## A 10,690,560-byte read is 10.7 million of them: that trips the
-        ## interpreter's 10,000,000-iteration loop cap outright, so any volume over
-        ## about 10 MB could not be read at all, and below the cap it still ran at
-        ## roughly 1.4 MB/s.
-        ##
-        ## mem_copy_from_ptr returns nil rather than copying when n exceeds either
-        ## the pointer's owned size or the Bytes, so this cannot overrun the buffer;
-        ## the cap above already clamps n to cap, which is the binding limit.
-        let copied: Int = mem_copy_from_ptr(ptr, buf, n)
-        if copied == nil:
-            mem_free(ptr)
-            return -1
-    mem_free(ptr)
-    return got
+    return ffi.call(libc_handle, "read", "int", [fd, buf, cap])
 
 ## ffio_write — write(2) all of buf. Returns bytes written, or negative.
 proc write(fd: Int, buf: Bytes) -> Int:
     let n: Int = bytes_len(buf)
     if n <= 0:
         return 0
-    let ptr = mem_alloc(n)
-    if ptr == nil:
-        return 0
-    ## One memcpy instead of one mem_write per byte -- same 10M-iteration-cap
-    ## problem as read() above. Returns nil rather than copying if n exceeds
-    ## either bound.
-    let copied: Int = mem_copy_to_ptr(ptr, buf, n)
-    if copied == nil:
-        mem_free(ptr)
-        return -1
-    let put: Int = ffi.call(libc_handle, "write", "int", [fd, ptr, n])
-    mem_free(ptr)
-    return put
+    return ffi.call(libc_handle, "write", "int", [fd, buf, n])
 
 ## write_at — Write all of buf at `offset`, without truncating the file.
 ##
