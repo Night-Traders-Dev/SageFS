@@ -61,6 +61,15 @@ let DEFAULT_BLOCK_SIZE: Int = 4096
 let DEFAULT_SEGMENT_SIZE: Int = 512
 let DEFAULT_TOTAL_BLOCKS: Int = 65536
 
+## Stage writes in one reusable chunk and hand it to the image layer every
+## 32 MiB. The previous 128 MiB batch allocated and zero-filled thirty-two
+## fresh 4 MiB chunks per 128 MiB write, then discarded them, so half the
+## staging memory traffic was zero-fill. Keeping one chunk and flushing it
+## when full preserves the run-coalescing (the flush already wrote each 4 MiB
+## piece separately) while zeroing 32 MiB instead of 128 MiB.
+let PENDING_DATA_CHUNK: Int = 33554432
+let PENDING_DATA_FLUSH: Int = 33554432
+
 class FileDescriptor:
     proc init(self, ino: Int, flags: Int, pos: Int):
         self.ino = ino
@@ -245,20 +254,25 @@ class VFS:
             return true
         let need: Int = self._pending_used + bs
         var chunk = self._pending_chunk
-        if chunk == nil or self._pending_chunk_used + bs > bytes_len(chunk):
-            ## Fixed chunks avoid the realloc-and-copy plus zero-fill of a
-            ## geometrically growing single buffer. A 64 MiB write used to
-            ## allocate and zero 128 MiB and copy the old buffer on every step.
-            chunk = bytes(4194304)
+        if chunk == nil:
+            if len(self._pending_chunks) > 0:
+                chunk = self._pending_chunks[0]
+            else:
+                chunk = bytes(PENDING_DATA_CHUNK)
+                push(self._pending_chunks, chunk)
             self._pending_chunk = chunk
             self._pending_chunk_used = 0
-            push(self._pending_chunks, chunk)
+        elif self._pending_chunk_used + bs > bytes_len(chunk):
+            ## The retained chunk is full. Flush it and reuse the same buffer:
+            ## flush keeps the chunk in _pending_chunks and resets the cursor.
+            self._flush_pending_data()
+            chunk = self._pending_chunk
         bytes_copy_range(chunk, self._pending_chunk_used, data, 0, bs)
         self._pending_chunk_used = self._pending_chunk_used + bs
         push(self._pending_addrs, blk_addr)
         push(self._pending_crcs, crc)
         self._pending_used = need
-        if self._pending_used >= 134217728:
+        if self._pending_used >= PENDING_DATA_FLUSH:
             self._flush_pending_data()
         return true
 
@@ -277,7 +291,7 @@ class VFS:
                     dict_delete(self.block_cache, str(addrs[ci]))
                     ci = ci + 1
         let crcs = self._pending_crcs
-        let blocks_per_chunk: Int = 4194304 / bs
+        let blocks_per_chunk: Int = PENDING_DATA_CHUNK / bs
         var i: Int = 0
         while i < len(addrs):
             let run_start: Int = addrs[i]
@@ -290,7 +304,7 @@ class VFS:
                 let chunk_idx: Int = int(gi / blocks_per_chunk)
                 let chunk_off: Int = (gi % blocks_per_chunk) * bs
                 var sub: Int = run_blocks - done
-                let room: Int = int((4194304 - chunk_off) / bs)
+                let room: Int = int((PENDING_DATA_CHUNK - chunk_off) / bs)
                 if sub > room:
                     sub = room
                 let chunk = chunks[chunk_idx]
@@ -326,12 +340,17 @@ class VFS:
                 let chunk = chunks[chunk_idx]
                 self._record_csum(addrs[i], bytes_slice(chunk, chunk_off, chunk_off + bs), -1)
             i = i + 1
-        self._pending_chunks = []
-        self._pending_chunk = nil
+        ## Keep the chunk for reuse. Zeroing a fresh 32 MiB buffer on every
+        ## flush was the largest memset in a sequential write; the previous
+        ## data has already been copied to the image at this point.
         self._pending_chunk_used = 0
         self._pending_addrs = []
         self._pending_crcs = []
         self._pending_used = 0
+        if len(chunks) > 0:
+            self._pending_chunk = chunks[0]
+        else:
+            self._pending_chunk = nil
 
     ## Read a contiguous span of image data in one operation. Bulk extent reads
     ## used to allocate and copy one 4 KiB Bytes per block, even though extents
@@ -1216,8 +1235,10 @@ class VFS:
         ##
         ## Keeping it separate removes the stale read and the conflated key space.
         ## Every path that changes an inode's content must call
-        ## _invalidate_content().
-        self.content_cache = {}
+        ## _invalidate_content(). The map is created on the first read: a
+        ## write-only stream never needs it, and allocating it up front put a
+        ## dictionary probe in the invalidation path of every 4 KiB write.
+        self.content_cache = nil
         ## Block cache: verified block content, invalidated by _write_block().
         ## 512 blocks is 2 MiB, enough for the metadata nodes a traversal touches
         ## and the data blocks of a small working set.
@@ -2420,7 +2441,7 @@ class VFS:
                         dedup_engine.inc_ref(existing_addr, true)
 
                 if phys_blk < 0:
-                    phys_blk = allocator.allocate_data_physical("warm")
+                    phys_blk = allocator.allocate_data_warm_physical()
                     if phys_blk < 0:
                         phys_blk = self._alloc_data_block("warm")
                     if phys_blk < 0:
@@ -2519,7 +2540,31 @@ class VFS:
                             dedup_engine.add_fp(chunk_fp, phys_blk)
 
                 if not dedup_hit:
-                    self._stage_data_block(phys_blk, chunk, chunk_off, chunk_crc)
+                    if chunk_off == 0 and bytes_len(chunk) == bs:
+                        ## Inline the common full-block staging case. Calling
+                        ## _stage_data_block() added a method dispatch and a
+                        ## repeated _init_block_size() lookup to every 4 KiB.
+                        var stage_chunk = self._pending_chunk
+                        if stage_chunk == nil:
+                            if len(self._pending_chunks) > 0:
+                                stage_chunk = self._pending_chunks[0]
+                            else:
+                                stage_chunk = bytes(PENDING_DATA_CHUNK)
+                                push(self._pending_chunks, stage_chunk)
+                            self._pending_chunk = stage_chunk
+                            self._pending_chunk_used = 0
+                        elif self._pending_chunk_used + bs > bytes_len(stage_chunk):
+                            self._flush_pending_data()
+                            stage_chunk = self._pending_chunk
+                        bytes_copy_range(stage_chunk, self._pending_chunk_used, chunk, 0, bs)
+                        self._pending_chunk_used = self._pending_chunk_used + bs
+                        push(self._pending_addrs, phys_blk)
+                        push(self._pending_crcs, chunk_crc)
+                        self._pending_used = self._pending_used + bs
+                        if self._pending_used >= PENDING_DATA_FLUSH:
+                            self._flush_pending_data()
+                    else:
+                        self._stage_data_block(phys_blk, chunk, chunk_off, chunk_crc)
                 ## Copy-on-write first, and this ordering is load-bearing. A
                 ## copy-on-write is also a fresh allocation, so testing allocated_new
                 ## first recorded the extent with this chunk's length: a 64-byte
@@ -3283,12 +3328,12 @@ class VFS:
         ## and inline test keeps the common repeated-read case to one dictionary
         ## probe, and reusing the cached key avoids allocating str(ino) twice on
         ## every 4 KiB read.
-        var content_key: String = ""
+        var content_key: String = self._content_key
+        if self._content_key_ino != ino:
+            self._content_key_ino = ino
+            content_key = str(ino)
+            self._content_key = content_key
         if self.content_cache != nil:
-            if self._content_key_ino != ino:
-                self._content_key_ino = ino
-                self._content_key = str(ino)
-            content_key = self._content_key
             let hit = self.content_cache[content_key]
             if hit != nil and bytes_len(hit) > 0:
                 return hit
@@ -3303,14 +3348,15 @@ class VFS:
             let raw: Bytes = self._hex_to_bytes(inode_obj.get_inline_data())
             return self._decode_inline_payload(inode_obj, raw)
         let result: Bytes = self._read_extent_data(self.extent, ino, inode_obj.size)
-        if self.content_cache != nil:
-            ## Bound it, so a workload touching many inodes cannot grow it without
-            ## limit. Evicting the oldest key is crude but correct: correctness
-            ## does not depend on what stays cached, only on _invalidate_content()
-            ## being called on every write.
-            if len(dict_keys(self.content_cache)) >= 256:
-                dict_delete(self.content_cache, dict_keys(self.content_cache)[0])
-            self.content_cache[content_key] = result
+        if self.content_cache == nil:
+            self.content_cache = {}
+        ## Bound it, so a workload touching many inodes cannot grow it without
+        ## limit. Evicting the oldest key is crude but correct: correctness
+        ## does not depend on what stays cached, only on _invalidate_content()
+        ## being called on every write.
+        if len(dict_keys(self.content_cache)) >= 256:
+            dict_delete(self.content_cache, dict_keys(self.content_cache)[0])
+        self.content_cache[content_key] = result
         return result
 
     ## Map every block an inode's extents name whose file offset falls in

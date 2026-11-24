@@ -135,9 +135,10 @@ class DedupEngine:
         ## whole block a second time. A hit avoids the string allocation.
         self.last_crc = crc
         self.last_fp = ""
-        if not self.bloom_test_crc(crc):
-            self.misses = self.misses + 1
-            return -1
+        ## The exact table is keyed by the same integer CRC and is already
+        ## O(1). Running three bloom hashes first only added work to every
+        ## unique-block write, because the filter answered "maybe" and the
+        ## table then answered "no" anyway.
         let exact = self.fingerprints_fast[crc]
         if exact != nil:
             self.crc_cache_crc[idx] = crc
@@ -169,12 +170,11 @@ class DedupEngine:
 
     proc add_crc(self, crc: Int, block_addr: Int, legacy_bloom: Bool = false):
         ## Datapath registration deliberately does not build the String
-        ## fingerprint "fp_<crc>" or add it to the string bloom filter: the
-        ## fast lookup uses fast_bloom and fingerprints_fast, and per-block
-        ## String construction was the largest allocation source in the 128 MiB
-        ## write flush. The generic add_fingerprint()/check_inline() API still
-        ## keeps the string bloom populated for callers and tests that use it.
-        self.bloom_add_crc(crc)
+        ## fingerprint "fp_<crc>" or touch either bloom filter: the fast lookup
+        ## goes straight to fingerprints_fast, and per-block String construction
+        ## was the largest allocation source in the 128 MiB write flush. The
+        ## generic add_fingerprint()/check_inline() API still keeps the string
+        ## bloom populated for callers and tests that use it.
         if legacy_bloom:
             self.bloom_add("fp_" + str(crc))
         if self.fingerprints_fast[crc] == nil:
@@ -272,9 +272,6 @@ class DedupEngine:
     proc check_fp(self, fp: String) -> Int:
         if self.fingerprint_algo == DEDUP_FP_FAST and indexof(fp, "fp_") == 0:
             let crc: Int = tonumber(slice(fp, 3, len(fp)))
-            if not self.bloom_test_crc(crc):
-                self.misses = self.misses + 1
-                return -1
             let exact = self.fingerprints_fast[crc]
             if exact != nil:
                 self.hits = self.hits + 1

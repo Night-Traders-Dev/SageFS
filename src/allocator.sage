@@ -195,6 +195,10 @@ class BlockAllocator:
         ## manager but not yet assigned to any nid. This allows sequential
         ## writes to skip the segment manager entirely for most blocks.
         self.prealloc_cache = {}
+        ## False in the common write path, where no caller has asked for
+        ## preallocation. Skipping the cache dictionary lookup entirely saves a
+        ## hash probe per 4 KiB block.
+        self._prealloc_active = false
 
         ## Allocation statistics for monitoring and tuning.
         self.stats_writes = 0
@@ -228,14 +232,37 @@ class BlockAllocator:
     ##
     ## Returns the physical block address, or -1 on failure.
     proc allocate_data_physical(self, temperature: String) -> Int:
+        if temperature == "warm":
+            return self.allocate_data_warm_physical()
         let seg_type = map_temperature_to_seg_type(temperature, false)
-        let cache = self.prealloc_cache[seg_type]
         var physical_blk = -1
-        if cache != nil and len(cache) > 0:
-            physical_blk = pop(cache)["physical_blk"]
-        else:
+        if self._prealloc_active:
+            let cache = self.prealloc_cache[seg_type]
+            if cache != nil and len(cache) > 0:
+                physical_blk = pop(cache)["physical_blk"]
+        if physical_blk < 0:
             try:
                 physical_blk = self.seg_mgr.allocate_block_addr(seg_type)
+                if physical_blk < 0:
+                    return -1
+            catch e:
+                return -1
+        self.allocated_blocks = self.allocated_blocks + 1
+        self.stats_writes = self.stats_writes + 1
+        return physical_blk
+
+    ## The warm-data fast path. The segment manager keeps a cursor for the
+    ## active segment, so this avoids mapping the temperature to a string and
+    ## hashing that string on every block.
+    proc allocate_data_warm_physical(self) -> Int:
+        var physical_blk = -1
+        if self._prealloc_active:
+            let cache = self.prealloc_cache["data_warm"]
+            if cache != nil and len(cache) > 0:
+                physical_blk = pop(cache)["physical_blk"]
+        if physical_blk < 0:
+            try:
+                physical_blk = self.seg_mgr.allocate_warm_block_addr()
                 if physical_blk < 0:
                     return -1
             catch e:
@@ -674,6 +701,8 @@ class BlockAllocator:
                 # Segment manager error — stop pre-allocating but don't
                 # fail; we may already have some blocks cached.
                 break
+        if allocated > 0:
+            self._prealloc_active = true
 
     ## Get one pre-allocated block from the cache for the given segment type.
     ##

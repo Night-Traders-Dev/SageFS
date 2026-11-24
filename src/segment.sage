@@ -516,7 +516,7 @@ class SegmentManager:
         ## SIT lookup and a free-block scan for every 4 KiB block. This records
         ## the last segment and the next offset, and falls back to the generic
         ## path whenever the cursor is stale.
-        self._fast_seg_type = ""
+        self._fast_seg_type_int = -1
         self._fast_segno = -1
         self._fast_entry = nil
         self._fast_next_off = 0
@@ -800,7 +800,17 @@ class SegmentManager:
     ## dictionary removes an allocation and two dictionary inserts from every
     ## 4 KiB unique write.
     proc allocate_block_addr(self, seg_type_str: String) -> Int:
-        if self._fast_segno >= 0 and self._fast_seg_type == seg_type_str and self._seg_epoch == self._fast_epoch:
+        let type_int = seg_type_to_int(seg_type_str)
+        if type_int == -1:
+            raise "SegmentManager.allocate_block: invalid segment type '" + seg_type_str + "'"
+        return self._allocate_block_addr_int(type_int)
+
+    ## Warm-data allocation without the string-to-type dispatch on every block.
+    proc allocate_warm_block_addr(self) -> Int:
+        return self._allocate_block_addr_int(1)
+
+    proc _allocate_block_addr_int(self, type_int: Int) -> Int:
+        if self._fast_segno >= 0 and self._fast_seg_type_int == type_int and self._seg_epoch == self._fast_epoch:
             let fast_entry = self._fast_entry
             let fast_off: Int = self._fast_next_off
             if fast_off < self.blocks_per_segment and fast_entry.valid_bitmap[fast_off] == 0:
@@ -810,9 +820,7 @@ class SegmentManager:
                 self._fast_next_off = fast_off + 1
                 return self.main_start_blk + self._fast_segno * self.blocks_per_segment + fast_off
 
-        let type_int = seg_type_to_int(seg_type_str)
-        if type_int == -1:
-            raise "SegmentManager.allocate_block: invalid segment type '" + seg_type_str + "'"
+        let seg_type_str: String = seg_type_to_string(type_int)
 
         # Get current segment for this type, or allocate one if needed
         let current_segno = self.current_segments[seg_type_str]
@@ -849,7 +857,7 @@ class SegmentManager:
 
         # Mark the block as valid
         entry.mark_valid(block_offset)
-        self._fast_seg_type = seg_type_str
+        self._fast_seg_type_int = type_int
         self._fast_segno = current_segno
         self._fast_entry = entry
         self._fast_next_off = block_offset + 1
