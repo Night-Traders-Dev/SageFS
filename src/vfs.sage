@@ -2414,7 +2414,7 @@ class VFS:
                 ## The source used for the dedup hash. For the common single-
                 ## block write this is the caller's buffer, so no 4 KiB copy is
                 ## made just to fingerprint bytes that a dedup hit never writes.
-                var fingerprint_src: Bytes = bytes()
+                var fingerprint_src = nil
                 var chunk_is_direct = false
                 if existing == nil and chunk_len == bs:
                     if placed == 0 and written == chunk_len:
@@ -2489,7 +2489,7 @@ class VFS:
                 ## writes it at all. Previously every block allocated and copied
                 ## a 4 KiB buffer before dedup ran, which churned the GC on
                 ## exactly the append path this optimises.
-                var chunk: Bytes = bytes()
+                var chunk = nil
                 if not dedup_hit:
                     if chunk_is_direct:
                         chunk = data

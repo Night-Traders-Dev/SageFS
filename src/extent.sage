@@ -253,6 +253,8 @@ class ExtentTree:
         let pending_entries = self.pending[pending_key]
         if pending_entries != nil and len(pending_entries) > 0:
             return true
+        if self.btree.root_block == 0:
+            return false
         let sgr = self._search_ge(self._key(ino, 0))
         if sgr == nil:
             return false
@@ -623,6 +625,8 @@ class ExtentTree:
                     if offsets[pi] <= file_offset and offsets[pi] + lengths[pi] > file_offset:
                         return Extent(offsets[pi], addrs[pi], lengths[pi])
                     pi = pi - 1
+        if self.btree.root_block == 0:
+            return nil
         let sgr = self._search_ge(self._key(ino, file_offset))
         if sgr == nil:
             ## No extent *starts* at or after file_offset, so the only candidate is
