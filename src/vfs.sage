@@ -1283,8 +1283,8 @@ class VFS:
         ## after a remount even though the correct size was sitting in the
         ## inode-entry area on disk.
         stub.size = size
-        self.inode.inodes[str(ino)] = stub
-        self.inode.dirty_inodes[str(ino)] = true
+        self.inode.inodes[ino] = stub
+        self.inode.dirty_inodes[ino] = true
         ## Keep the allocator ahead of the inode we just restored.
         self.inode.note_inode(ino)
 
@@ -2249,7 +2249,7 @@ class VFS:
         let inode_obj = inode_mgr.get_inode(fd_ino)
         if inode_obj == nil:
             return -1
-        let inode_key: String = inode_mgr._last_key
+        let inode_key: Int = inode_mgr._last_key
         let original_size: Int = inode_obj.size
         let written: Int = bytes_len(data)
         if written == 0:

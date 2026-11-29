@@ -549,7 +549,7 @@ class InodeManager:
         ##   nat_table — reference to the filesystem's NAT instance, which
         ##               must expose allocate_nid() and free_nid(nid) methods.
 
-        ## In-memory inode table: str(ino) -> SageFSInode
+        ## In-memory inode table: ino -> SageFSInode
         self.inodes = {}
 
         ## NAT integration for NID allocation / deallocation
@@ -561,19 +561,19 @@ class InodeManager:
         ## Pool of recycled inode numbers available for reuse
         self.free_inos = []
 
-        ## Dirty set: str(ino) -> true for inodes modified since last checkpoint
+        ## Dirty set: ino -> true for inodes modified since last checkpoint
         self.dirty_inodes = {}
 
-        ## Last lookup key. get_inode() and update_inode() run on every write,
-        ## and str(ino) allocates; sequential writes reuse the same inode.
+        ## Last lookup key. get_inode() and update_inode() run on every write;
+        ## sequential writes reuse the same inode.
         self._last_ino = -1
-        self._last_key = ""
+        self._last_key = -1
         self._last_inode = nil
 
-    proc _ino_key(self, ino: Int) -> String:
+    proc _ino_key(self, ino: Int) -> Int:
         if self._last_ino != ino:
             self._last_ino = ino
-            self._last_key = str(ino)
+            self._last_key = ino
             ## update_inode() goes through this helper without touching
             ## _last_inode. Leaving the old object cached under the new ino
             ## made get_inode(N) return the previous inode's object.
@@ -629,7 +629,7 @@ class InodeManager:
             inode.set_flag(INODE_FLAG_INLINE_DENTRY)
 
         ## Register in the inode table and mark dirty for next checkpoint
-        let key: String = str(ino)
+        let key: Int = ino
         self.inodes[key] = inode
         self.dirty_inodes[key] = true
 
@@ -651,7 +651,7 @@ class InodeManager:
         ## leaking a NAT nid per mount. The docstring already said this method
         ## must be called exactly once during mkfs; making the body match that is
         ## safer than trusting every future caller to remember.
-        let key: String = str(ROOT_INO)
+        let key: Int = ROOT_INO
         if dict_has(self.inodes, key):
             return self.inodes[key]
 
@@ -687,7 +687,7 @@ class InodeManager:
         ## exist in the in-memory table.
         if ino == self._last_ino and self._last_inode != nil:
             return self._last_inode
-        let key: String = self._ino_key(ino)
+        let key: Int = self._ino_key(ino)
         let inode = self.inodes[key]
         self._last_inode = inode
         return inode
@@ -706,7 +706,7 @@ class InodeManager:
         ##   4. Add the inode number to the free pool for recycling
         ##
         ## Returns true on success, false if the inode was not found.
-        let key: String = str(ino)
+        let key: Int = ino
 
         if not dict_has(self.inodes, key):
             return false
@@ -738,7 +738,7 @@ class InodeManager:
         ## Must be called after any mutation to inode metadata or data
         ## pointers.  The checkpoint subsystem uses the dirty set to
         ## determine which inodes need to be flushed to stable storage.
-        let key: String = self._ino_key(ino)
+        let key: Int = self._ino_key(ino)
         if self.inodes[key] != nil:
             self.dirty_inodes[key] = true
 
@@ -752,7 +752,7 @@ class InodeManager:
         let keys: Array = dict_keys(self.dirty_inodes)
         var i: Int = 0
         while i < len(keys):
-            let key: String = keys[i]
+            let key: Int = tonumber(keys[i])
             if dict_has(self.inodes, key):
                 push(result, self.inodes[key])
             i = i + 1
@@ -770,7 +770,7 @@ class InodeManager:
         let keys: Array = dict_keys(self.inodes)
         var i: Int = 0
         while i < len(keys):
-            self.dirty_inodes[keys[i]] = true
+            self.dirty_inodes[tonumber(keys[i])] = true
             i = i + 1
 
     proc checkpoint(self):
@@ -790,7 +790,7 @@ class InodeManager:
         ##
         ## Called when a new directory entry (hard link) is created that
         ## points to this inode.
-        let key: String = str(ino)
+        let key: Int = ino
         if dict_has(self.inodes, key):
             let inode: SageFSInode = self.inodes[key]
             inode.nlink = inode.nlink + 1
@@ -807,7 +807,7 @@ class InodeManager:
         ##
         ## Returns true if the inode was fully deleted, false if it still
         ## exists (either not found, or nlink/size > 0).
-        let key: String = str(ino)
+        let key: Int = ino
 
         if not dict_has(self.inodes, key):
             return false
@@ -902,7 +902,7 @@ class InodeManager:
         ## is not representable yet (the inode area is a fixed 32 KiB and
         ## MAX_INLINE_DENTRIES caps a directory at 200 entries), so every
         ## directory this can return is inline.
-        let key = str(ino)
+        let key = ino
         if not dict_has(self.inodes, key):
             return []
         let inode_obj = self.inodes[key]

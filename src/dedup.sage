@@ -177,20 +177,24 @@ class DedupEngine:
         ## bloom populated for callers and tests that use it.
         if legacy_bloom:
             self.bloom_add("fp_" + str(crc))
+        let prior = self.block_to_crc[block_addr]
         if self.fingerprints_fast[crc] == nil:
             self.fingerprints_fast[crc] = block_addr
+        elif prior == nil:
+            ## One physical block is implicit while fast_block_counts has no
+            ## entry. Only a second distinct block with the same content needs
+            ## an explicit count, so unique sequential writes no longer create
+            ## one map entry per 4 KiB block just to say "1".
+            let counts = self.fast_block_counts
+            let n = counts[crc]
+            if n == nil:
+                counts[crc] = 2
+            else:
+                counts[crc] = n + 1
         if self.last_crc == crc:
             let idx: Int = crc & (DEDUP_CRC_CACHE_SIZE - 1)
             self.crc_cache_crc[idx] = crc
             self.crc_cache_addr[idx] = block_addr
-        let prior = self.block_to_crc[block_addr]
-        if prior == nil:
-            let counts = self.fast_block_counts
-            let n = counts[crc]
-            if n == nil:
-                counts[crc] = 1
-            else:
-                counts[crc] = n + 1
         self.block_to_crc[block_addr] = crc
         if prior != nil:
             self._note_reregistration(block_addr)
@@ -342,10 +346,17 @@ class DedupEngine:
             dict_delete(self.reference_counts, block_addr)
             let counts = self.fast_block_counts
             let n = counts[crc]
-            if n != nil and n <= 1:
+            if n == nil:
+                ## No explicit count means this was the only physical block
+                ## holding the content.
+                dict_delete(self.fingerprints_fast, crc)
+            elif n <= 1:
                 dict_delete(counts, crc)
                 dict_delete(self.fingerprints_fast, crc)
-            elif n != nil:
+            elif n == 2:
+                ## One block remains, so the count becomes implicit again.
+                dict_delete(counts, crc)
+            else:
                 counts[crc] = n - 1
             ## Deliberately not clearing a bloom bit: another block may still
             ## share this fingerprint, and clearing it would report that shared

@@ -106,21 +106,20 @@ class ExtentTree:
         ## punch_hole() has to convert a byte range into a block-number delta,
         ## and it was adding byte offsets straight to block addresses.
         self.block_size = block_size
-        ## The pending maps are keyed by str(ino). Sequential writes hit the
-        ## same inode thousands of times, and str() allocates a String every
-        ## call, so remember the last key. This is a correctness-neutral cache:
-        ## a different inode simply recomputes it.
+        ## The pending maps are keyed by ino. Sequential writes hit the same
+        ## inode thousands of times, so remember the last key. This is a
+        ## correctness-neutral cache: a different inode simply recomputes it.
         self._pending_key_ino = -1
-        self._pending_key = ""
+        self._pending_key = -1
         self._pending_entries = nil
         self._pending_addrs = nil
         self._pending_lengths = nil
         self._pending_starts_ready = false
 
-    proc _ino_key(self, ino: Int) -> String:
+    proc _ino_key(self, ino: Int) -> Int:
         if self._pending_key_ino != ino:
             self._pending_key_ino = ino
-            self._pending_key = str(ino)
+            self._pending_key = ino
             self._pending_entries = nil
             self._pending_addrs = nil
             self._pending_lengths = nil
@@ -249,7 +248,7 @@ class ExtentTree:
     ## write and the whole append loop O(N^2). An indexed search for the first
     ## possible key answers the same question in O(log N).
     proc has_extents(self, ino: Int) -> Bool:
-        let pending_key: String = self._ino_key(ino)
+        let pending_key: Int = self._ino_key(ino)
         let pending_entries = self.pending[pending_key]
         if pending_entries != nil and len(pending_entries) > 0:
             return true
@@ -359,10 +358,10 @@ class ExtentTree:
             return true
 
         let bs: Int = self.block_size
-        var pending_key: String = self._pending_key
+        var pending_key: Int = self._pending_key
         if self._pending_key_ino != ino:
             self._pending_key_ino = ino
-            pending_key = str(ino)
+            pending_key = ino
             self._pending_key = pending_key
             self._pending_entries = nil
             self._pending_addrs = nil
@@ -407,7 +406,7 @@ class ExtentTree:
         push(lengths, length)
         if self._pending_starts_ready:
             let starts = self.pending_starts[pending_key]
-            starts[str(file_offset)] = count
+            starts[file_offset] = count
         if bs > 0 and (file_offset % bs != 0 or length % bs != 0):
             self.pending_unaligned[pending_key] = true
         let next_count: Int = self.pending_count + 1
@@ -595,7 +594,7 @@ class ExtentTree:
     ## Look up the extent containing the given logical file offset.
     ## Returns the Extent, or nil if no extent maps to the offset.
     proc lookup_extent(self, ino: Int, file_offset: Int) -> Extent:
-        let pending_key: String = self._ino_key(ino)
+        let pending_key: Int = self._ino_key(ino)
         if dict_has(self.pending, pending_key):
             let offsets = self.pending[pending_key]
             let addrs = self.pending_addrs[pending_key]
@@ -607,11 +606,11 @@ class ExtentTree:
                 starts = {}
                 var si: Int = 0
                 while si < len(offsets):
-                    starts[str(offsets[si])] = si
+                    starts[offsets[si]] = si
                     si = si + 1
                 self.pending_starts[pending_key] = starts
                 self._pending_starts_ready = true
-            let start_key: String = str(file_offset)
+            let start_key: Int = file_offset
             let start_idx = starts[start_key]
             if start_idx != nil:
                 return Extent(offsets[start_idx], addrs[start_idx], lengths[start_idx])
