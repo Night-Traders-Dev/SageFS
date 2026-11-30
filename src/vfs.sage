@@ -439,9 +439,10 @@ class VFS:
         ## 4 KiB write into a disk write plus a fresh 4 MiB chunk allocation.
         if flush_pending:
             self._flush_pending_data()
-        let key: String = str(blk_addr)
-        if cache and self.block_cache != nil and dict_has(self.block_cache, key):
-            return self.block_cache[key]
+        if cache and self.block_cache != nil and len(dict_keys(self.block_cache)) > 0:
+            let key: String = str(blk_addr)
+            if dict_has(self.block_cache, key):
+                return self.block_cache[key]
         let bs = self._init_block_size()
         let offset = blk_addr * bs
         var result: Bytes = bytes()
@@ -530,10 +531,13 @@ class VFS:
 
     proc _write_block(self, blk_addr: Int, data: Bytes, off_in_block: Int = 0, crc: Int = -1):
         self._flush_pending_data()
-        let cache_key: String = str(blk_addr)
-        let was_cached: Bool = self.block_cache != nil and dict_has(self.block_cache, cache_key)
-        if was_cached:
-            dict_delete(self.block_cache, cache_key)
+        var was_cached: Bool = false
+        var cache_key: String = ""
+        if self.block_cache != nil and len(dict_keys(self.block_cache)) > 0:
+            cache_key = str(blk_addr)
+            was_cached = dict_has(self.block_cache, cache_key)
+            if was_cached:
+                dict_delete(self.block_cache, cache_key)
         ## Write `data` into a block, starting `off_in_block` bytes into it.
         ##
         ## The offset matters for any partial write landing mid-block. A 16-byte patch
