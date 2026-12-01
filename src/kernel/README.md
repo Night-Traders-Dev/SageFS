@@ -1,8 +1,10 @@
 # SageFS Kernel Driver (Phase 9)
 
 `sagefs.c` is a Linux VFS kernel module that registers the `sagefs` filesystem
-type. The current implementation is an in-memory nodev filesystem backed by the
-VFS inode and page caches; it does not read the on-disk SageFS format.
+type. The current implementation is an in-memory nodev filesystem: VFS metadata
+and directory entries are held in kernel memory, and regular-file data is
+backed by a private tmpfs mount through shmem. It does not read the on-disk
+SageFS format.
 
 ## Build
 
@@ -23,6 +25,11 @@ ln -s a.txt /mnt/sagefs/link
 mv /mnt/sagefs/a.txt /mnt/sagefs/b.txt
 rm /mnt/sagefs/b.txt
 
+# xattrs and fallocate
+echo hello > /mnt/sagefs/a.txt
+setfattr -n user.test -v value /mnt/sagefs/a.txt
+fallocate -l 8M /mnt/sagefs/a.txt
+
 # Optional resource limits
 sudo mount -t sagefs -o size=64M,nr_inodes=4096 none /mnt/sagefs
 sudo umount /mnt/sagefs
@@ -37,22 +44,32 @@ sudo umount /mnt/sagefs
 ## Current Status
 
 - Nodev mount works; create/read/write/mmap/truncate, mkdir, symlink, hardlink,
-  rename, unlink, and rmdir pass isolated-mount smoke tests.
+  rename, unlink, rmdir, and `O_TMPFILE` pass isolated-mount smoke tests.
 - Module loads and unloads cleanly; `rcu_barrier()` is used before the inode
   cache is destroyed.
-- Data is held in the VFS page cache. Pages are marked unevictable and there is
-  no swap or reclaim support.
-- `size=` limits allocated page-cache data and `nr_inodes=` limits inode
-  allocation. Defaults are half of RAM for both; `nr_inodes=0` means unlimited.
+- Regular-file data is backed by a private tmpfs mount created with
+  `vfs_kern_mount()` and `shmem_file_setup_with_mnt()`. Page cache is therefore
+  reclaimable and swappable instead of being pinned unevictable memory.
+- If tmpfs is unavailable, the driver falls back to unevictable page-cache
+  data and logs a warning; the filesystem remains mountable but loses reclaim.
+- `size=` and `nr_inodes=` are enforced by the VFS counters and by the private
+  tmpfs mount. Defaults are half of RAM; `nr_inodes=0` means unlimited.
   `statfs`/`df` and `show_options` report the configured limits and usage.
-- Failed page allocations at the size limit are removed from the page cache, so
-  sparse reads and writes cannot bypass `size=` accounting.
-- Replacing an isolated tmpfs mount with SageFS passes (`size=`/`nr_inodes=`,
-  multi-file 16 MiB I/O, checksum verification, and restoration of the original
-  tmpfs contents after unmount).
-- This is still not suitable as a production `/tmp` replacement: there is no
-  swap/reclaim, and block-device support (`get_tree_bdev`), on-disk
-  superblock/inode parsing, xattrs/ACLs, `O_TMPFILE`, and `fallocate` are not
-  implemented.
-- The in-memory driver is useful for VFS testing and isolated tmpfs experiments;
-  the on-disk SageFS implementation remains the authoritative filesystem format.
+- Extended attributes support the `user.*`, `trusted.*`, and `security.*`
+  namespaces. ACLs are not implemented.
+- `fallocate` supports allocation, `PUNCH_HOLE`, `ZERO_RANGE`, and
+  `KEEP_SIZE`; `UNSHARE_RANGE` is a no-op. `COLLAPSE_RANGE`, `INSERT_RANGE`,
+  and `WRITE_ZEROES` are unsupported.
+- QEMU/KVM validation with a 256 MiB guest and 512 MiB swap:
+  - A 160 MiB file survived memory pressure while `Shmem` dropped from about
+    166 MiB to under 6 MiB; checksums were unchanged under pressure and after
+    `swapoff`.
+  - `size=8M` stopped writes at 8 MiB, and `nr_inodes=8` stopped the eighth
+    file after the root inode.
+  - xattr, fallocate, mmap, truncate, splice, `O_TMPFILE`, and `rmmod` checks
+    passed.
+- This is still not suitable as a production `/tmp` replacement: ACLs,
+  block-device support (`get_tree_bdev`), on-disk superblock/inode parsing,
+  and on-disk fsck are not implemented. The in-memory driver is useful for VFS
+  testing and isolated tmpfs experiments; the on-disk SageFS implementation
+  remains the authoritative filesystem format.

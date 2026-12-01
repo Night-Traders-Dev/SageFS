@@ -1,3 +1,5 @@
+> **Historical design note (2026):** This page describes the earlier block-device/on-disk driver design. The current `src/kernel/sagefs.c` is an in-memory nodev driver with shmem-backed regular-file data and no on-disk format. See [`../src/kernel/README.md`](../src/kernel/README.md) for current status.
+
 # SageFS Kernel Driver (Phase 9)
 
 ## Overview

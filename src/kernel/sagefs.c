@@ -23,12 +23,27 @@
 #include <linux/mnt_idmapping.h>
 #include <linux/highmem.h>
 #include <linux/seq_file.h>
+#include <linux/xattr.h>
+#include <linux/falloc.h>
+#include <linux/shmem_fs.h>
+#include <linux/percpu_counter.h>
+#include <linux/overflow.h>
 
 #define SAGEFS_MAGIC 0x53414745
 #define SAGEFS_NAME_MAX 255
 
+struct sagefs_xattr {
+	struct list_head list;
+	char *name;
+	void *value;
+	size_t size;
+};
+
 struct sagefs_inode_info {
 	struct inode vfs_inode;
+	struct list_head xattrs;
+	struct mutex xattr_lock;
+	struct file *backing;
 };
 
 struct sagefs_sb_info {
@@ -36,7 +51,10 @@ struct sagefs_sb_info {
 	unsigned long max_inodes;
 	atomic_long_t used_blocks;
 	atomic_long_t used_inodes;
+	struct vfsmount *backing_mnt;
 };
+
+static void sagefs_free_xattrs(struct sagefs_inode_info *ei);
 
 static struct kmem_cache *sagefs_inode_cachep;
 
@@ -62,6 +80,11 @@ static void sagefs_destroy_inode(struct inode *inode)
 	struct sagefs_inode_info *ei = container_of(inode, struct sagefs_inode_info, vfs_inode);
 	struct super_block *sb = inode->i_sb;
 
+	if (ei->backing) {
+		fput(ei->backing);
+		ei->backing = NULL;
+	}
+	sagefs_free_xattrs(ei);
 	if (sb && sb->s_fs_info)
 		atomic_long_dec(&((struct sagefs_sb_info *)sb->s_fs_info)->used_inodes);
 	kmem_cache_free(sagefs_inode_cachep, ei);
@@ -72,7 +95,224 @@ static void sagefs_inode_init_once(void *data)
 	struct sagefs_inode_info *ei = data;
 
 	inode_init_once(&ei->vfs_inode);
+	INIT_LIST_HEAD(&ei->xattrs);
+	mutex_init(&ei->xattr_lock);
 }
+
+static struct sagefs_inode_info *SAGEFS_I(struct inode *inode)
+{
+	return container_of(inode, struct sagefs_inode_info, vfs_inode);
+}
+
+static void sagefs_sync_size_locked(struct inode *inode)
+{
+	struct sagefs_inode_info *ei = SAGEFS_I(inode);
+	loff_t size;
+
+	if (!ei->backing)
+		return;
+
+	size = i_size_read(ei->backing->f_inode);
+	if (size != i_size_read(inode))
+		i_size_write(inode, size);
+}
+
+static void sagefs_sync_size(struct inode *inode)
+{
+	inode_lock(inode);
+	sagefs_sync_size_locked(inode);
+	inode_unlock(inode);
+}
+
+static void sagefs_evict_inode(struct inode *inode)
+{
+	struct sagefs_inode_info *ei = SAGEFS_I(inode);
+	struct file *backing = ei->backing;
+
+	if (backing) {
+		ei->backing = NULL;
+		inode->i_mapping = &inode->i_data;
+	}
+	truncate_inode_pages_final(&inode->i_data);
+	if (backing)
+		fput(backing);
+	clear_inode(inode);
+}
+
+static struct sagefs_xattr *sagefs_find_xattr(struct sagefs_inode_info *ei,
+					      const char *name)
+{
+	struct sagefs_xattr *xattr;
+
+	list_for_each_entry(xattr, &ei->xattrs, list) {
+		if (strcmp(xattr->name, name) == 0)
+			return xattr;
+	}
+
+	return NULL;
+}
+
+static void sagefs_free_xattr(struct sagefs_xattr *xattr)
+{
+	kfree(xattr->name);
+	kvfree(xattr->value);
+	kfree(xattr);
+}
+
+static void sagefs_free_xattrs(struct sagefs_inode_info *ei)
+{
+	struct sagefs_xattr *xattr, *next;
+
+	list_for_each_entry_safe(xattr, next, &ei->xattrs, list) {
+		list_del(&xattr->list);
+		sagefs_free_xattr(xattr);
+	}
+}
+
+static int sagefs_xattr_get(const struct xattr_handler *handler,
+			    struct dentry *dentry, struct inode *inode,
+			    const char *name, void *buffer, size_t size)
+{
+	struct sagefs_inode_info *ei = SAGEFS_I(inode);
+	struct sagefs_xattr *xattr;
+	const char *full_name = xattr_full_name(handler, name);
+	int ret;
+
+	mutex_lock(&ei->xattr_lock);
+	xattr = sagefs_find_xattr(ei, full_name);
+	if (!xattr) {
+		ret = -ENODATA;
+	} else if (size == 0) {
+		ret = xattr->size;
+	} else if (size < xattr->size) {
+		ret = -ERANGE;
+	} else {
+		memcpy(buffer, xattr->value, xattr->size);
+		ret = xattr->size;
+	}
+	mutex_unlock(&ei->xattr_lock);
+
+	return ret;
+}
+
+static int sagefs_xattr_set(const struct xattr_handler *handler,
+			    struct mnt_idmap *idmap, struct dentry *dentry,
+			    struct inode *inode, const char *name,
+			    const void *value, size_t size, int flags)
+{
+	struct sagefs_inode_info *ei = SAGEFS_I(inode);
+	struct sagefs_xattr *xattr;
+	const char *full_name = xattr_full_name(handler, name);
+	void *copy = NULL;
+	int ret = 0;
+
+	if (size > XATTR_SIZE_MAX)
+		return -E2BIG;
+
+	if (value) {
+		copy = kvmalloc(size, GFP_KERNEL);
+		if (!copy)
+			return -ENOMEM;
+		memcpy(copy, value, size);
+	}
+
+	mutex_lock(&ei->xattr_lock);
+	xattr = sagefs_find_xattr(ei, full_name);
+	if (!value) {
+		if (!xattr) {
+			ret = -ENODATA;
+		} else {
+			list_del(&xattr->list);
+			sagefs_free_xattr(xattr);
+		}
+	} else if (xattr && (flags & XATTR_CREATE)) {
+		ret = -EEXIST;
+	} else if (!xattr && (flags & XATTR_REPLACE)) {
+		ret = -ENODATA;
+	} else if (xattr) {
+		kvfree(xattr->value);
+		xattr->value = copy;
+		xattr->size = size;
+		copy = NULL;
+	} else {
+		xattr = kzalloc(sizeof(*xattr), GFP_KERNEL);
+		if (!xattr) {
+			ret = -ENOMEM;
+		} else {
+			xattr->name = kstrdup(full_name, GFP_KERNEL);
+			if (!xattr->name) {
+				kfree(xattr);
+				ret = -ENOMEM;
+			} else {
+				xattr->value = copy;
+				xattr->size = size;
+				list_add(&xattr->list, &ei->xattrs);
+				copy = NULL;
+			}
+		}
+	}
+	mutex_unlock(&ei->xattr_lock);
+
+	kvfree(copy);
+	return ret;
+}
+
+static ssize_t sagefs_listxattr(struct dentry *dentry, char *buffer,
+				size_t size)
+{
+	struct sagefs_inode_info *ei = SAGEFS_I(d_inode(dentry));
+	struct sagefs_xattr *xattr;
+	size_t total = 0;
+	size_t used = 0;
+
+	mutex_lock(&ei->xattr_lock);
+	list_for_each_entry(xattr, &ei->xattrs, list)
+		total += strlen(xattr->name) + 1;
+
+	if (size == 0) {
+		mutex_unlock(&ei->xattr_lock);
+		return total;
+	}
+	if (size < total) {
+		mutex_unlock(&ei->xattr_lock);
+		return -ERANGE;
+	}
+
+	list_for_each_entry(xattr, &ei->xattrs, list) {
+		size_t len = strlen(xattr->name) + 1;
+
+		memcpy(buffer + used, xattr->name, len);
+		used += len;
+	}
+	mutex_unlock(&ei->xattr_lock);
+
+	return used;
+}
+
+static const struct xattr_handler sagefs_user_xattr_handler = {
+	.prefix = XATTR_USER_PREFIX,
+	.get = sagefs_xattr_get,
+	.set = sagefs_xattr_set,
+};
+
+static const struct xattr_handler sagefs_trusted_xattr_handler = {
+	.prefix = XATTR_TRUSTED_PREFIX,
+	.get = sagefs_xattr_get,
+	.set = sagefs_xattr_set,
+};
+
+static const struct xattr_handler sagefs_security_xattr_handler = {
+	.prefix = XATTR_SECURITY_PREFIX,
+	.get = sagefs_xattr_get,
+	.set = sagefs_xattr_set,
+};
+
+static const struct xattr_handler * const sagefs_xattr_handlers[] = {
+	&sagefs_user_xattr_handler,
+	&sagefs_trusted_xattr_handler,
+	&sagefs_security_xattr_handler,
+	NULL,
+};
 
 static int sagefs_charge_blocks(struct super_block *sb, unsigned long nr)
 {
@@ -183,6 +423,322 @@ static const struct address_space_operations sagefs_aops = {
 	.free_folio	= sagefs_free_folio,
 };
 
+static int sagefs_alloc_folio(struct inode *inode, pgoff_t index)
+{
+	struct address_space *mapping = inode->i_mapping;
+	struct sagefs_sb_info *sbi = inode->i_sb->s_fs_info;
+	struct folio *folio;
+
+	folio = __filemap_get_folio(mapping, index,
+				    FGP_CREAT | FGP_LOCK | FGP_WRITE,
+				    mapping_gfp_mask(mapping));
+	if (IS_ERR(folio))
+		return PTR_ERR(folio);
+
+	if (!folio_test_uptodate(folio)) {
+		if (!folio->private) {
+			if (sagefs_charge_blocks(inode->i_sb, 1)) {
+				generic_error_remove_folio(mapping, folio);
+				folio_unlock(folio);
+				folio_put(folio);
+				return -ENOSPC;
+			}
+			folio->private = sbi;
+		}
+
+		folio_zero_range(folio, 0, folio_size(folio));
+		flush_dcache_folio(folio);
+		folio_mark_uptodate(folio);
+	}
+
+	folio_unlock(folio);
+	folio_put(folio);
+	return 0;
+}
+
+static int sagefs_getattr(struct mnt_idmap *idmap, const struct path *path,
+			 struct kstat *stat, u32 request_mask,
+			 unsigned int query_flags)
+{
+	struct inode *inode = d_inode(path->dentry);
+	struct sagefs_inode_info *ei = SAGEFS_I(inode);
+
+	sagefs_sync_size(inode);
+	generic_fillattr(idmap, request_mask, inode, stat);
+	if (ei->backing) {
+		stat->size = i_size_read(ei->backing->f_inode);
+		stat->blocks = ei->backing->f_inode->i_blocks;
+		stat->blksize = PAGE_SIZE;
+	}
+	return 0;
+}
+
+static int sagefs_file_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+			       struct iattr *attr)
+{
+	struct inode *inode = d_inode(dentry);
+	struct sagefs_inode_info *ei = SAGEFS_I(inode);
+	struct inode *backing_inode;
+	int error;
+
+	if (!ei->backing)
+		return simple_setattr(idmap, dentry, attr);
+
+	sagefs_sync_size_locked(inode);
+	error = setattr_prepare(idmap, dentry, attr);
+	if (error)
+		return error;
+
+	backing_inode = ei->backing->f_inode;
+	if (attr->ia_valid & ATTR_SIZE) {
+		loff_t oldsize = i_size_read(backing_inode);
+		loff_t newsize = attr->ia_size;
+
+		if (newsize < oldsize) {
+			loff_t holebegin = round_up(newsize, PAGE_SIZE);
+
+			inode_lock(backing_inode);
+			if (oldsize > holebegin)
+				unmap_mapping_range(backing_inode->i_mapping,
+						    holebegin, 0, 1);
+			shmem_truncate_range(backing_inode, newsize,
+					     (uoff_t)-1);
+			if (oldsize > holebegin)
+				unmap_mapping_range(backing_inode->i_mapping,
+						    holebegin, 0, 1);
+			i_size_write(backing_inode, newsize);
+			inode_unlock(backing_inode);
+		} else if (newsize > oldsize) {
+			inode_lock(backing_inode);
+			i_size_write(backing_inode, newsize);
+			inode_unlock(backing_inode);
+		}
+	}
+
+	setattr_copy(idmap, inode, attr);
+	if (attr->ia_valid & ATTR_SIZE)
+		i_size_write(inode, i_size_read(backing_inode));
+	mark_inode_dirty(inode);
+	return 0;
+}
+
+static ssize_t sagefs_file_read_iter(struct kiocb *iocb, struct iov_iter *iter)
+{
+	struct file *file = iocb->ki_filp;
+	struct inode *inode = file_inode(file);
+	struct sagefs_inode_info *ei = SAGEFS_I(inode);
+	struct kiocb backing_iocb;
+	ssize_t ret;
+
+	if (!ei->backing)
+		return generic_file_read_iter(iocb, iter);
+
+	sagefs_sync_size(inode);
+	backing_iocb = *iocb;
+	backing_iocb.ki_filp = ei->backing;
+	ret = ei->backing->f_op->read_iter(&backing_iocb, iter);
+	iocb->ki_pos = backing_iocb.ki_pos;
+	file_accessed(file);
+	return ret;
+}
+
+static ssize_t sagefs_file_write_iter(struct kiocb *iocb, struct iov_iter *iter)
+{
+	struct file *file = iocb->ki_filp;
+	struct inode *inode = file_inode(file);
+	struct sagefs_inode_info *ei = SAGEFS_I(inode);
+	struct kiocb backing_iocb;
+	ssize_t ret;
+
+	if (!ei->backing)
+		return generic_file_write_iter(iocb, iter);
+
+	inode_lock(inode);
+	sagefs_sync_size_locked(inode);
+	ret = file_remove_privs(file);
+	if (ret)
+		goto out;
+	ret = file_update_time(file);
+	if (ret)
+		goto out;
+
+	backing_iocb = *iocb;
+	backing_iocb.ki_filp = ei->backing;
+	ret = ei->backing->f_op->write_iter(&backing_iocb, iter);
+	iocb->ki_pos = backing_iocb.ki_pos;
+	if (ret > 0)
+		sagefs_sync_size_locked(inode);
+out:
+	inode_unlock(inode);
+	return ret;
+}
+
+static vm_fault_t sagefs_fault(struct vm_fault *vmf)
+{
+	struct inode *inode = file_inode(vmf->vma->vm_file);
+	struct sagefs_inode_info *ei = SAGEFS_I(inode);
+	struct page *page;
+
+	if (!ei->backing)
+		return VM_FAULT_SIGBUS;
+
+	page = shmem_read_mapping_page_gfp(ei->backing->f_mapping,
+					   vmf->pgoff,
+					   mapping_gfp_mask(ei->backing->f_mapping));
+	if (IS_ERR(page))
+		return vmf_error(PTR_ERR(page));
+
+	lock_page(page);
+	vmf->page = page;
+	return VM_FAULT_LOCKED;
+}
+
+static const struct vm_operations_struct sagefs_vm_ops = {
+	.fault		= sagefs_fault,
+	.map_pages	= filemap_map_pages,
+};
+
+static int sagefs_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct inode *inode = file_inode(file);
+	struct sagefs_inode_info *ei = SAGEFS_I(inode);
+
+	if (!ei->backing)
+		return generic_file_mmap(file, vma);
+
+	file_accessed(file);
+	vma->vm_ops = &sagefs_vm_ops;
+	return 0;
+}
+
+static loff_t sagefs_llseek(struct file *file, loff_t offset, int whence)
+{
+	sagefs_sync_size(file_inode(file));
+	return generic_file_llseek(file, offset, whence);
+}
+
+static ssize_t sagefs_splice_read(struct file *in, loff_t *ppos,
+				  struct pipe_inode_info *pipe, size_t len,
+				  unsigned int flags)
+{
+	struct sagefs_inode_info *ei = SAGEFS_I(file_inode(in));
+	loff_t pos = *ppos;
+	ssize_t ret;
+
+	if (!ei->backing)
+		return filemap_splice_read(in, ppos, pipe, len, flags);
+	if (!ei->backing->f_op->splice_read)
+		return filemap_splice_read(ei->backing, &pos, pipe, len, flags);
+
+	ret = ei->backing->f_op->splice_read(ei->backing, &pos, pipe, len,
+					     flags);
+	*ppos = pos;
+	return ret;
+}
+
+static long sagefs_fallocate(struct file *file, int mode, loff_t offset,
+			     loff_t len)
+{
+	struct inode *inode = file_inode(file);
+	struct sagefs_inode_info *ei = SAGEFS_I(inode);
+	loff_t end;
+	pgoff_t index, last;
+	int ret = 0;
+
+	if (check_add_overflow(offset, len, &end) ||
+	    end > inode->i_sb->s_maxbytes)
+		return -EFBIG;
+
+	inode_lock(inode);
+	sagefs_sync_size_locked(inode);
+
+	if (ei->backing) {
+		switch (mode & FALLOC_FL_MODE_MASK) {
+		case FALLOC_FL_PUNCH_HOLE:
+		case FALLOC_FL_ALLOCATE_RANGE:
+			ret = ei->backing->f_op->fallocate(ei->backing, mode,
+							   offset, len);
+			break;
+		case FALLOC_FL_ZERO_RANGE: {
+			struct inode *backing_inode = ei->backing->f_inode;
+			loff_t unmap_start = round_down(offset, PAGE_SIZE);
+			loff_t unmap_end = round_up(end, PAGE_SIZE);
+
+			ret = inode_newsize_ok(inode, end);
+			if (ret)
+				break;
+
+			inode_lock(backing_inode);
+			if (unmap_end > unmap_start)
+				unmap_mapping_range(backing_inode->i_mapping,
+						    unmap_start,
+						    unmap_end - unmap_start, 0);
+			shmem_truncate_range(backing_inode, offset, end - 1);
+			if (unmap_end > unmap_start)
+				unmap_mapping_range(backing_inode->i_mapping,
+						    unmap_start,
+						    unmap_end - unmap_start, 0);
+			if (!(mode & FALLOC_FL_KEEP_SIZE) &&
+			    end > i_size_read(backing_inode)) {
+				i_size_write(backing_inode, end);
+				i_size_write(inode, end);
+			}
+			inode_unlock(backing_inode);
+			break;
+		}
+		case FALLOC_FL_UNSHARE_RANGE:
+			break;
+		default:
+			ret = -EOPNOTSUPP;
+			break;
+		}
+		if (!ret)
+			sagefs_sync_size_locked(inode);
+		inode_unlock(inode);
+		return ret;
+	}
+
+	switch (mode & FALLOC_FL_MODE_MASK) {
+	case FALLOC_FL_PUNCH_HOLE:
+		truncate_pagecache_range(inode, offset, end - 1);
+		break;
+	case FALLOC_FL_ZERO_RANGE:
+		ret = inode_newsize_ok(inode, end);
+		if (ret)
+			break;
+		if (!(mode & FALLOC_FL_KEEP_SIZE) && end > i_size_read(inode))
+			i_size_write(inode, end);
+		truncate_pagecache_range(inode, offset, end - 1);
+		break;
+	case FALLOC_FL_UNSHARE_RANGE:
+		break;
+	case FALLOC_FL_ALLOCATE_RANGE:
+		if (!(mode & FALLOC_FL_KEEP_SIZE)) {
+			ret = inode_newsize_ok(inode, end);
+			if (ret)
+				break;
+		}
+		index = offset >> PAGE_SHIFT;
+		last = (end - 1) >> PAGE_SHIFT;
+		for (; index <= last; index++) {
+			ret = sagefs_alloc_folio(inode, index);
+			if (ret)
+				break;
+			cond_resched();
+		}
+		if (!ret && !(mode & FALLOC_FL_KEEP_SIZE) &&
+		    end > i_size_read(inode))
+			i_size_write(inode, end);
+		break;
+	default:
+		ret = -EOPNOTSUPP;
+		break;
+	}
+
+	inode_unlock(inode);
+	return ret;
+}
+
 static int sagefs_charge_inode(struct super_block *sb)
 {
 	struct sagefs_sb_info *sbi = sb->s_fs_info;
@@ -213,7 +769,10 @@ static struct inode *sagefs_get_inode(struct super_block *sb,
 				      const struct inode *dir,
 				      umode_t mode, dev_t dev, int *errp)
 {
+	struct sagefs_sb_info *sbi = sb->s_fs_info;
+	struct sagefs_inode_info *ei;
 	struct inode *inode;
+	struct file *backing = NULL;
 	int err;
 
 	err = sagefs_charge_inode(sb);
@@ -230,13 +789,28 @@ static struct inode *sagefs_get_inode(struct super_block *sb,
 	}
 
 	*errp = 0;
+	ei = SAGEFS_I(inode);
 
 	inode->i_ino = get_next_ino();
 	inode_init_owner(&nop_mnt_idmap, inode, dir, mode);
-	inode->i_mapping->a_ops = &sagefs_aops;
-	mapping_set_gfp_mask(inode->i_mapping, GFP_HIGHUSER);
-	mapping_set_unevictable(inode->i_mapping);
 	simple_inode_init_ts(inode);
+
+	if ((mode & S_IFMT) == S_IFREG && sbi->backing_mnt) {
+		backing = shmem_file_setup_with_mnt(sbi->backing_mnt,
+						    "sagefs", 0, mk_vma_flags());
+		if (IS_ERR(backing)) {
+			err = PTR_ERR(backing);
+			iput(inode);
+			*errp = err;
+			return NULL;
+		}
+		ei->backing = backing;
+		inode->i_mapping = backing->f_inode->i_mapping;
+	} else {
+		inode->i_mapping->a_ops = &sagefs_aops;
+		mapping_set_gfp_mask(inode->i_mapping, GFP_HIGHUSER);
+		mapping_set_unevictable(inode->i_mapping);
+	}
 
 	switch (mode & S_IFMT) {
 	case S_IFREG:
@@ -313,6 +887,20 @@ static int sagefs_symlink(struct mnt_idmap *idmap, struct inode *dir,
 	return 0;
 }
 
+static int sagefs_tmpfile(struct mnt_idmap *idmap, struct inode *dir,
+			  struct file *file, umode_t mode)
+{
+	struct inode *inode;
+	int error;
+
+	inode = sagefs_get_inode(dir->i_sb, dir, mode | S_IFREG, 0, &error);
+	if (!inode)
+		return error;
+
+	d_tmpfile(file, inode);
+	return finish_open_simple(file, 0);
+}
+
 static const struct inode_operations sagefs_dir_inode_ops = {
 	.create		= sagefs_create,
 	.lookup		= simple_lookup,
@@ -323,29 +911,44 @@ static const struct inode_operations sagefs_dir_inode_ops = {
 	.rmdir		= simple_rmdir,
 	.mknod		= sagefs_mknod,
 	.rename		= simple_rename,
+	.tmpfile	= sagefs_tmpfile,
 	.setattr	= simple_setattr,
-	.getattr	= simple_getattr,
+	.getattr	= sagefs_getattr,
+	.listxattr	= sagefs_listxattr,
 };
 
 static const struct inode_operations sagefs_file_inode_ops = {
-	.setattr	= simple_setattr,
-	.getattr	= simple_getattr,
+	.setattr	= sagefs_file_setattr,
+	.getattr	= sagefs_getattr,
+	.listxattr	= sagefs_listxattr,
 };
 
 static const struct file_operations sagefs_file_ops = {
 	.owner		= THIS_MODULE,
-	.llseek		= generic_file_llseek,
-	.read_iter	= generic_file_read_iter,
-	.write_iter	= generic_file_write_iter,
-	.mmap		= generic_file_mmap,
+	.llseek		= sagefs_llseek,
+	.read_iter	= sagefs_file_read_iter,
+	.write_iter	= sagefs_file_write_iter,
+	.mmap		= sagefs_mmap,
+	.splice_read	= sagefs_splice_read,
+	.fallocate	= sagefs_fallocate,
 	.fsync		= noop_fsync,
 };
 
 static int sagefs_statfs(struct dentry *dentry, struct kstatfs *buf)
 {
 	struct sagefs_sb_info *sbi = dentry->d_sb->s_fs_info;
-	unsigned long used_blocks = (unsigned long)atomic_long_read(&sbi->used_blocks);
+	unsigned long used_blocks;
 	unsigned long used_inodes = (unsigned long)atomic_long_read(&sbi->used_inodes);
+
+	if (sbi->backing_mnt) {
+		struct shmem_sb_info *backing_sbi =
+			sbi->backing_mnt->mnt_sb->s_fs_info;
+
+		used_blocks = (unsigned long)percpu_counter_sum_positive(
+			&backing_sbi->used_blocks);
+	} else {
+		used_blocks = (unsigned long)atomic_long_read(&sbi->used_blocks);
+	}
 
 	buf->f_type = SAGEFS_MAGIC;
 	buf->f_bsize = PAGE_SIZE;
@@ -364,20 +967,62 @@ static int sagefs_statfs(struct dentry *dentry, struct kstatfs *buf)
 static int sagefs_show_options(struct seq_file *m, struct dentry *root)
 {
 	struct sagefs_sb_info *sbi = root->d_sb->s_fs_info;
+	u64 size;
+
+	if (sbi->max_blocks > (unsigned long)(LLONG_MAX >> PAGE_SHIFT))
+		size = LLONG_MAX;
+	else
+		size = (u64)sbi->max_blocks << PAGE_SHIFT;
 
 	seq_printf(m, ",size=%llu,nr_inodes=%lu",
-		   (unsigned long long)sbi->max_blocks << PAGE_SHIFT,
-		   sbi->max_inodes);
+		   (unsigned long long)size, sbi->max_inodes);
 	return 0;
 }
 
 static const struct super_operations sagefs_super_ops = {
 	.alloc_inode	= sagefs_alloc_inode,
 	.destroy_inode	= sagefs_destroy_inode,
+	.evict_inode	= sagefs_evict_inode,
 	.drop_inode	= inode_just_drop,
 	.statfs		= sagefs_statfs,
 	.show_options	= sagefs_show_options,
 };
+
+static int sagefs_init_backing(struct sagefs_sb_info *sbi)
+{
+	struct file_system_type *type;
+	struct vfsmount *mnt;
+	char opts[160];
+	u64 size;
+
+	if (!IS_ENABLED(CONFIG_SHMEM))
+		return 0;
+
+	if (sbi->max_blocks > (unsigned long)(LLONG_MAX >> PAGE_SHIFT))
+		size = LLONG_MAX;
+	else
+		size = (u64)sbi->max_blocks << PAGE_SHIFT;
+
+	type = get_fs_type("tmpfs");
+	if (!type) {
+		pr_warn("sagefs: tmpfs is unavailable, using memory backing\n");
+		return 0;
+	}
+
+	snprintf(opts, sizeof(opts), "size=%llu,nr_inodes=%lu,huge=never,mode=0755",
+		 (unsigned long long)size, sbi->max_inodes);
+	mnt = vfs_kern_mount(type, 0, "sagefs", opts);
+	if (type->owner)
+		module_put(type->owner);
+	if (IS_ERR(mnt)) {
+		pr_warn("sagefs: failed to create tmpfs backing: %ld\n",
+			PTR_ERR(mnt));
+		return 0;
+	}
+
+	sbi->backing_mnt = mnt;
+	return 0;
+}
 
 static int sagefs_fill_super(struct super_block *sb, struct fs_context *fc)
 {
@@ -388,11 +1033,16 @@ static int sagefs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (!sbi)
 		return -ENOMEM;
 
+	err = sagefs_init_backing(sbi);
+	if (err)
+		return err;
+
 	sb->s_maxbytes		= MAX_LFS_FILESIZE;
 	sb->s_blocksize		= PAGE_SIZE;
 	sb->s_blocksize_bits	= PAGE_SHIFT;
 	sb->s_magic		= SAGEFS_MAGIC;
 	sb->s_op		= &sagefs_super_ops;
+	sb->s_xattr		= sagefs_xattr_handlers;
 	sb->s_d_flags		= DCACHE_DONTCACHE;
 	sb->s_time_gran		= 1;
 
@@ -441,7 +1091,7 @@ static int sagefs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 			return -EINVAL;
 		sbi->max_blocks = (unsigned long)min_t(u64,
 						      value >> PAGE_SHIFT,
-						      ULONG_MAX);
+						      (u64)(MAX_LFS_FILESIZE >> PAGE_SHIFT));
 		if (!sbi->max_blocks)
 			sbi->max_blocks = 1;
 		return 0;
@@ -494,8 +1144,14 @@ static int sagefs_init_fs_context(struct fs_context *fc)
 
 static void sagefs_kill_sb(struct super_block *sb)
 {
+	struct sagefs_sb_info *sbi = sb->s_fs_info;
+
 	kill_anon_super(sb);
-	kfree(sb->s_fs_info);
+	if (sbi && sbi->backing_mnt) {
+		kern_unmount(sbi->backing_mnt);
+		sbi->backing_mnt = NULL;
+	}
+	kfree(sbi);
 	sb->s_fs_info = NULL;
 }
 
@@ -541,4 +1197,4 @@ module_exit(sagefs_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("SageFS Contributors");
 MODULE_DESCRIPTION("SageFS Linux kernel filesystem driver");
-MODULE_VERSION("0.4.0");
+MODULE_VERSION("0.5.0");

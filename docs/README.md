@@ -71,20 +71,22 @@ For newcomers, we recommend reading the documentation in dependency order:
 
 ## Kernel Driver Implementation Status
 
-SageFS now includes a native Linux VFS kernel module (`src/kernel/sagefs.c`) that registers
-as a filesystem type via `init_fs_context` + `get_tree_nodev`/`get_tree_bdev`. Unlike the
-earlier char-device + sysfs daemon architecture, the VFS driver communicates directly with
-the kernel block layer via `sb_bread`/`brelse`, eliminating the need for a userspace daemon.
+SageFS includes a native Linux VFS kernel module (`src/kernel/sagefs.c`) that registers
+as a nodev filesystem via `init_fs_context` + `get_tree_nodev`. VFS metadata is held in
+kernel memory, while regular-file data is backed by a private tmpfs mount through shmem,
+so page cache is reclaimable and swappable. It does not currently read the on-disk SageFS
+format; block-device support remains future work. See `src/kernel/README.md` for current
+status.
 
 ### Current Architecture
 
 ```
 Kernel VFS Layer
     └─ sagefs.ko (VFS filesystem driver)
-        └─ init_fs_context → get_tree_nodev/get_tree_bdev
-            └─ fill_super → sagefs_iget → inode ops
-                └─ Block Layer (sb_bread / sb_bread)
-                    └─ On-disk format (block device / image file)
+        └─ init_fs_context → get_tree_nodev
+            └─ fill_super → inode/dentry operations
+                └─ private tmpfs mount (shmem_file_setup_with_mnt)
+                    └─ reclaimable/swappable page cache
 ```
 
 ## Architecture Overview
@@ -94,8 +96,8 @@ Kernel VFS Layer
 - **FUSE Bridge:** Native `/dev/fuse` direct I/O via SageVM FFI (ABI 7.26) — primary userspace mount path
 - **VFS Layer:** SageVM with POSIX operations via FFI
 - **Binary Format:** Native image format (block-aligned, little-endian)
-- **Kernel Driver:** sagefs.ko VFS filesystem driver — `mount -t sagefs` directly via kernel block layer (Phase 9)
-- **Kernel↔Userspace:** Direct VFS + block layer (no ioctl/sysfs daemon needed)
+- **Kernel Driver:** sagefs.ko VFS filesystem driver — nodev `mount -t sagefs` with shmem-backed regular-file data (Phase 9)
+- **Kernel↔Userspace:** Direct VFS + private tmpfs backing (no ioctl/sysfs daemon needed)
 
 ## Reading Order
 
