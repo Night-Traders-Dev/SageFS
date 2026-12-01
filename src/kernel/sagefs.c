@@ -28,6 +28,9 @@
 #include <linux/shmem_fs.h>
 #include <linux/percpu_counter.h>
 #include <linux/overflow.h>
+#include <linux/posix_acl.h>
+#include <linux/posix_acl_xattr.h>
+#include <linux/iversion.h>
 
 #define SAGEFS_MAGIC 0x53414745
 #define SAGEFS_NAME_MAX 255
@@ -44,6 +47,10 @@ struct sagefs_inode_info {
 	struct list_head xattrs;
 	struct mutex xattr_lock;
 	struct file *backing;
+#ifdef CONFIG_FS_POSIX_ACL
+	struct posix_acl *acl_access;
+	struct posix_acl *acl_default;
+#endif
 };
 
 struct sagefs_sb_info {
@@ -55,6 +62,18 @@ struct sagefs_sb_info {
 };
 
 static void sagefs_free_xattrs(struct sagefs_inode_info *ei);
+
+static void sagefs_free_acls(struct sagefs_inode_info *ei)
+{
+#ifdef CONFIG_FS_POSIX_ACL
+	posix_acl_release(ei->acl_access);
+	posix_acl_release(ei->acl_default);
+	ei->acl_access = NULL;
+	ei->acl_default = NULL;
+#else
+	(void)ei;
+#endif
+}
 
 static struct kmem_cache *sagefs_inode_cachep;
 
@@ -85,6 +104,7 @@ static void sagefs_destroy_inode(struct inode *inode)
 		ei->backing = NULL;
 	}
 	sagefs_free_xattrs(ei);
+	sagefs_free_acls(ei);
 	if (sb && sb->s_fs_info)
 		atomic_long_dec(&((struct sagefs_sb_info *)sb->s_fs_info)->used_inodes);
 	kmem_cache_free(sagefs_inode_cachep, ei);
@@ -97,12 +117,92 @@ static void sagefs_inode_init_once(void *data)
 	inode_init_once(&ei->vfs_inode);
 	INIT_LIST_HEAD(&ei->xattrs);
 	mutex_init(&ei->xattr_lock);
+#ifdef CONFIG_FS_POSIX_ACL
+	ei->acl_access = NULL;
+	ei->acl_default = NULL;
+#endif
 }
 
 static struct sagefs_inode_info *SAGEFS_I(struct inode *inode)
 {
 	return container_of(inode, struct sagefs_inode_info, vfs_inode);
 }
+
+#ifdef CONFIG_FS_POSIX_ACL
+static struct posix_acl *sagefs_get_inode_acl(struct inode *inode, int type,
+					      bool rcu)
+{
+	struct sagefs_inode_info *ei = SAGEFS_I(inode);
+	struct posix_acl *acl;
+
+	if (rcu)
+		return ERR_PTR(-ECHILD);
+
+	mutex_lock(&ei->xattr_lock);
+	switch (type) {
+	case ACL_TYPE_ACCESS:
+		acl = posix_acl_dup(ei->acl_access);
+		break;
+	case ACL_TYPE_DEFAULT:
+		acl = posix_acl_dup(ei->acl_default);
+		break;
+	default:
+		acl = ERR_PTR(-EINVAL);
+		break;
+	}
+	mutex_unlock(&ei->xattr_lock);
+
+	return acl;
+}
+
+static void sagefs_store_acl(struct sagefs_inode_info *ei, struct inode *inode,
+			     int type, struct posix_acl *acl)
+{
+	struct posix_acl **slot;
+	struct posix_acl *old;
+
+	slot = type == ACL_TYPE_ACCESS ? &ei->acl_access : &ei->acl_default;
+
+	mutex_lock(&ei->xattr_lock);
+	old = *slot;
+	*slot = posix_acl_dup(acl);
+	mutex_unlock(&ei->xattr_lock);
+
+	posix_acl_release(old);
+	set_cached_acl(inode, type, acl);
+}
+
+static int sagefs_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
+			  struct posix_acl *acl, int type)
+{
+	struct inode *inode = d_inode(dentry);
+	struct sagefs_inode_info *ei = SAGEFS_I(inode);
+	umode_t mode = inode->i_mode;
+	int error;
+
+	if (type == ACL_TYPE_DEFAULT) {
+		if (!S_ISDIR(inode->i_mode))
+			return acl ? -EACCES : 0;
+	} else if (type == ACL_TYPE_ACCESS) {
+		if (acl) {
+			error = posix_acl_update_mode(idmap, inode, &mode, &acl);
+			if (error)
+				return error;
+		}
+	} else {
+		return -EINVAL;
+	}
+
+	if (type == ACL_TYPE_ACCESS && mode != inode->i_mode)
+		inode->i_mode = mode;
+	sagefs_store_acl(ei, inode, type, acl);
+	inode_set_ctime_current(inode);
+	if (IS_I_VERSION(inode))
+		inode_inc_iversion(inode);
+
+	return 0;
+}
+#endif
 
 static void sagefs_sync_size_locked(struct inode *inode)
 {
@@ -268,6 +368,12 @@ static ssize_t sagefs_listxattr(struct dentry *dentry, char *buffer,
 	mutex_lock(&ei->xattr_lock);
 	list_for_each_entry(xattr, &ei->xattrs, list)
 		total += strlen(xattr->name) + 1;
+#ifdef CONFIG_FS_POSIX_ACL
+	if (ei->acl_access)
+		total += sizeof(XATTR_NAME_POSIX_ACL_ACCESS);
+	if (ei->acl_default)
+		total += sizeof(XATTR_NAME_POSIX_ACL_DEFAULT);
+#endif
 
 	if (size == 0) {
 		mutex_unlock(&ei->xattr_lock);
@@ -284,6 +390,20 @@ static ssize_t sagefs_listxattr(struct dentry *dentry, char *buffer,
 		memcpy(buffer + used, xattr->name, len);
 		used += len;
 	}
+#ifdef CONFIG_FS_POSIX_ACL
+	if (ei->acl_access) {
+		size_t len = sizeof(XATTR_NAME_POSIX_ACL_ACCESS);
+
+		memcpy(buffer + used, XATTR_NAME_POSIX_ACL_ACCESS, len);
+		used += len;
+	}
+	if (ei->acl_default) {
+		size_t len = sizeof(XATTR_NAME_POSIX_ACL_DEFAULT);
+
+		memcpy(buffer + used, XATTR_NAME_POSIX_ACL_DEFAULT, len);
+		used += len;
+	}
+#endif
 	mutex_unlock(&ei->xattr_lock);
 
 	return used;
@@ -481,45 +601,64 @@ static int sagefs_file_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	struct inode *backing_inode;
 	int error;
 
-	if (!ei->backing)
-		return simple_setattr(idmap, dentry, attr);
+	if (!ei->backing) {
+		error = simple_setattr(idmap, dentry, attr);
+	} else {
+		sagefs_sync_size_locked(inode);
+		error = setattr_prepare(idmap, dentry, attr);
+		if (error)
+			return error;
 
-	sagefs_sync_size_locked(inode);
-	error = setattr_prepare(idmap, dentry, attr);
-	if (error)
-		return error;
+		backing_inode = ei->backing->f_inode;
+		if (attr->ia_valid & ATTR_SIZE) {
+			loff_t oldsize = i_size_read(backing_inode);
+			loff_t newsize = attr->ia_size;
 
-	backing_inode = ei->backing->f_inode;
-	if (attr->ia_valid & ATTR_SIZE) {
-		loff_t oldsize = i_size_read(backing_inode);
-		loff_t newsize = attr->ia_size;
+			if (newsize < oldsize) {
+				loff_t holebegin = round_up(newsize, PAGE_SIZE);
 
-		if (newsize < oldsize) {
-			loff_t holebegin = round_up(newsize, PAGE_SIZE);
-
-			inode_lock(backing_inode);
-			if (oldsize > holebegin)
-				unmap_mapping_range(backing_inode->i_mapping,
-						    holebegin, 0, 1);
-			shmem_truncate_range(backing_inode, newsize,
-					     (uoff_t)-1);
-			if (oldsize > holebegin)
-				unmap_mapping_range(backing_inode->i_mapping,
-						    holebegin, 0, 1);
-			i_size_write(backing_inode, newsize);
-			inode_unlock(backing_inode);
-		} else if (newsize > oldsize) {
-			inode_lock(backing_inode);
-			i_size_write(backing_inode, newsize);
-			inode_unlock(backing_inode);
+				inode_lock(backing_inode);
+				if (oldsize > holebegin)
+					unmap_mapping_range(backing_inode->i_mapping,
+							    holebegin, 0, 1);
+				shmem_truncate_range(backing_inode, newsize,
+						     (uoff_t)-1);
+				if (oldsize > holebegin)
+					unmap_mapping_range(backing_inode->i_mapping,
+							    holebegin, 0, 1);
+				i_size_write(backing_inode, newsize);
+				inode_unlock(backing_inode);
+			} else if (newsize > oldsize) {
+				inode_lock(backing_inode);
+				i_size_write(backing_inode, newsize);
+				inode_unlock(backing_inode);
+			}
 		}
+
+		setattr_copy(idmap, inode, attr);
+		if (attr->ia_valid & ATTR_SIZE)
+			i_size_write(inode, i_size_read(backing_inode));
+		mark_inode_dirty(inode);
+		error = 0;
 	}
 
-	setattr_copy(idmap, inode, attr);
-	if (attr->ia_valid & ATTR_SIZE)
-		i_size_write(inode, i_size_read(backing_inode));
-	mark_inode_dirty(inode);
-	return 0;
+#ifdef CONFIG_FS_POSIX_ACL
+	if (!error && (attr->ia_valid & ATTR_MODE))
+		error = posix_acl_chmod(idmap, dentry, inode->i_mode);
+#endif
+	return error;
+}
+
+static int sagefs_dir_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+			      struct iattr *attr)
+{
+	int error = simple_setattr(idmap, dentry, attr);
+
+#ifdef CONFIG_FS_POSIX_ACL
+	if (!error && (attr->ia_valid & ATTR_MODE))
+		error = posix_acl_chmod(idmap, dentry, d_inode(dentry)->i_mode);
+#endif
+	return error;
 }
 
 static ssize_t sagefs_file_read_iter(struct kiocb *iocb, struct iov_iter *iter)
@@ -766,13 +905,18 @@ static void sagefs_uncharge_inode(struct super_block *sb)
 }
 
 static struct inode *sagefs_get_inode(struct super_block *sb,
-				      const struct inode *dir,
+				      struct inode *dir,
 				      umode_t mode, dev_t dev, int *errp)
 {
 	struct sagefs_sb_info *sbi = sb->s_fs_info;
 	struct sagefs_inode_info *ei;
 	struct inode *inode;
 	struct file *backing = NULL;
+	umode_t inode_mode = mode;
+#ifdef CONFIG_FS_POSIX_ACL
+	struct posix_acl *acl = NULL;
+	struct posix_acl *default_acl = NULL;
+#endif
 	int err;
 
 	err = sagefs_charge_inode(sb);
@@ -781,10 +925,25 @@ static struct inode *sagefs_get_inode(struct super_block *sb,
 		return NULL;
 	}
 
+#ifdef CONFIG_FS_POSIX_ACL
+	if (dir) {
+		err = posix_acl_create(dir, &inode_mode, &default_acl, &acl);
+		if (err) {
+			sagefs_uncharge_inode(sb);
+			*errp = err;
+			return NULL;
+		}
+	}
+#endif
+
 	inode = new_inode(sb);
 	if (!inode) {
 		sagefs_uncharge_inode(sb);
 		*errp = -ENOMEM;
+#ifdef CONFIG_FS_POSIX_ACL
+		posix_acl_release(acl);
+		posix_acl_release(default_acl);
+#endif
 		return NULL;
 	}
 
@@ -792,16 +951,20 @@ static struct inode *sagefs_get_inode(struct super_block *sb,
 	ei = SAGEFS_I(inode);
 
 	inode->i_ino = get_next_ino();
-	inode_init_owner(&nop_mnt_idmap, inode, dir, mode);
+	inode_init_owner(&nop_mnt_idmap, inode, dir, inode_mode);
 	simple_inode_init_ts(inode);
 
-	if ((mode & S_IFMT) == S_IFREG && sbi->backing_mnt) {
+	if ((inode_mode & S_IFMT) == S_IFREG && sbi->backing_mnt) {
 		backing = shmem_file_setup_with_mnt(sbi->backing_mnt,
 						    "sagefs", 0, mk_vma_flags());
 		if (IS_ERR(backing)) {
 			err = PTR_ERR(backing);
 			iput(inode);
 			*errp = err;
+#ifdef CONFIG_FS_POSIX_ACL
+			posix_acl_release(acl);
+			posix_acl_release(default_acl);
+#endif
 			return NULL;
 		}
 		ei->backing = backing;
@@ -812,7 +975,7 @@ static struct inode *sagefs_get_inode(struct super_block *sb,
 		mapping_set_unevictable(inode->i_mapping);
 	}
 
-	switch (mode & S_IFMT) {
+	switch (inode_mode & S_IFMT) {
 	case S_IFREG:
 		inode->i_op = &sagefs_file_inode_ops;
 		inode->i_fop = &sagefs_file_ops;
@@ -827,9 +990,20 @@ static struct inode *sagefs_get_inode(struct super_block *sb,
 		inode_nohighmem(inode);
 		break;
 	default:
-		init_special_inode(inode, mode, dev);
+		init_special_inode(inode, inode_mode, dev);
 		break;
 	}
+
+#ifdef CONFIG_FS_POSIX_ACL
+	if (acl) {
+		sagefs_store_acl(ei, inode, ACL_TYPE_ACCESS, acl);
+		posix_acl_release(acl);
+	}
+	if (default_acl) {
+		sagefs_store_acl(ei, inode, ACL_TYPE_DEFAULT, default_acl);
+		posix_acl_release(default_acl);
+	}
+#endif
 
 	return inode;
 }
@@ -912,15 +1086,23 @@ static const struct inode_operations sagefs_dir_inode_ops = {
 	.mknod		= sagefs_mknod,
 	.rename		= simple_rename,
 	.tmpfile	= sagefs_tmpfile,
-	.setattr	= simple_setattr,
+	.setattr	= sagefs_dir_setattr,
 	.getattr	= sagefs_getattr,
 	.listxattr	= sagefs_listxattr,
+#ifdef CONFIG_FS_POSIX_ACL
+	.get_inode_acl	= sagefs_get_inode_acl,
+	.set_acl	= sagefs_set_acl,
+#endif
 };
 
 static const struct inode_operations sagefs_file_inode_ops = {
 	.setattr	= sagefs_file_setattr,
 	.getattr	= sagefs_getattr,
 	.listxattr	= sagefs_listxattr,
+#ifdef CONFIG_FS_POSIX_ACL
+	.get_inode_acl	= sagefs_get_inode_acl,
+	.set_acl	= sagefs_set_acl,
+#endif
 };
 
 static const struct file_operations sagefs_file_ops = {
@@ -1041,6 +1223,9 @@ static int sagefs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_blocksize		= PAGE_SIZE;
 	sb->s_blocksize_bits	= PAGE_SHIFT;
 	sb->s_magic		= SAGEFS_MAGIC;
+#ifdef CONFIG_FS_POSIX_ACL
+	sb->s_flags		|= SB_POSIXACL;
+#endif
 	sb->s_op		= &sagefs_super_ops;
 	sb->s_xattr		= sagefs_xattr_handlers;
 	sb->s_d_flags		= DCACHE_DONTCACHE;
@@ -1197,4 +1382,4 @@ module_exit(sagefs_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("SageFS Contributors");
 MODULE_DESCRIPTION("SageFS Linux kernel filesystem driver");
-MODULE_VERSION("0.5.0");
+MODULE_VERSION("0.6.0");

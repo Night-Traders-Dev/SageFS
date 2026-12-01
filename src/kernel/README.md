@@ -30,6 +30,13 @@ echo hello > /mnt/sagefs/a.txt
 setfattr -n user.test -v value /mnt/sagefs/a.txt
 fallocate -l 8M /mnt/sagefs/a.txt
 
+# POSIX ACLs
+setfacl -m u:1000:r /mnt/sagefs/a.txt
+getfacl /mnt/sagefs/a.txt
+mkdir /mnt/sagefs/dir
+setfacl -d -m u:1000:r /mnt/sagefs/dir
+getfacl /mnt/sagefs/dir
+
 # Optional resource limits
 sudo mount -t sagefs -o size=64M,nr_inodes=4096 none /mnt/sagefs
 sudo umount /mnt/sagefs
@@ -56,7 +63,9 @@ sudo umount /mnt/sagefs
   tmpfs mount. Defaults are half of RAM; `nr_inodes=0` means unlimited.
   `statfs`/`df` and `show_options` report the configured limits and usage.
 - Extended attributes support the `user.*`, `trusted.*`, and `security.*`
-  namespaces. ACLs are not implemented.
+  namespaces. POSIX access and default ACLs are supported in memory, including
+  permission checks, `getfacl`/`setfacl`, ACL inheritance, `listxattr`, and
+  chmod mask updates.
 - `fallocate` supports allocation, `PUNCH_HOLE`, `ZERO_RANGE`, and
   `KEEP_SIZE`; `UNSHARE_RANGE` is a no-op. `COLLAPSE_RANGE`, `INSERT_RANGE`,
   and `WRITE_ZEROES` are unsupported.
@@ -66,10 +75,11 @@ sudo umount /mnt/sagefs
     `swapoff`.
   - `size=8M` stopped writes at 8 MiB, and `nr_inodes=8` stopped the eighth
     file after the root inode.
-  - xattr, fallocate, mmap, truncate, splice, `O_TMPFILE`, and `rmmod` checks
-    passed.
-- This is still not suitable as a production `/tmp` replacement: ACLs,
-  block-device support (`get_tree_bdev`), on-disk superblock/inode parsing,
-  and on-disk fsck are not implemented. The in-memory driver is useful for VFS
-  testing and isolated tmpfs experiments; the on-disk SageFS implementation
-  remains the authoritative filesystem format.
+  - xattr, fallocate, mmap, truncate, splice, `O_TMPFILE`, ACL
+    set/get/list/remove, ACL permission enforcement, chmod mask updates,
+    default-ACL inheritance, and `rmmod` checks passed.
+- This is still not suitable as a production `/tmp` replacement: ACLs are
+  in-memory only, and block-device support (`get_tree_bdev`), on-disk
+  superblock/inode parsing, and on-disk fsck are not implemented. The in-memory
+  driver is useful for VFS testing and isolated tmpfs experiments; the on-disk
+  SageFS implementation remains the authoritative filesystem format.

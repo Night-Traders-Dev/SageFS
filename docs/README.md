@@ -74,9 +74,9 @@ For newcomers, we recommend reading the documentation in dependency order:
 SageFS includes a native Linux VFS kernel module (`src/kernel/sagefs.c`) that registers
 as a nodev filesystem via `init_fs_context` + `get_tree_nodev`. VFS metadata is held in
 kernel memory, while regular-file data is backed by a private tmpfs mount through shmem,
-so page cache is reclaimable and swappable. It does not currently read the on-disk SageFS
-format; block-device support remains future work. See `src/kernel/README.md` for current
-status.
+so page cache is reclaimable and swappable. POSIX access/default ACLs and ACL inheritance
+are supported in memory. It does not currently read the on-disk SageFS format;
+block-device support remains future work. See `src/kernel/README.md` for current status.
 
 ### Current Architecture
 
@@ -96,7 +96,7 @@ Kernel VFS Layer
 - **FUSE Bridge:** Native `/dev/fuse` direct I/O via SageVM FFI (ABI 7.26) — primary userspace mount path
 - **VFS Layer:** SageVM with POSIX operations via FFI
 - **Binary Format:** Native image format (block-aligned, little-endian)
-- **Kernel Driver:** sagefs.ko VFS filesystem driver — nodev `mount -t sagefs` with shmem-backed regular-file data (Phase 9)
+- **Kernel Driver:** sagefs.ko VFS filesystem driver — nodev `mount -t sagefs` with shmem-backed regular-file data, xattrs, and POSIX ACLs (Phase 9)
 - **Kernel↔Userspace:** Direct VFS + private tmpfs backing (no ioctl/sysfs daemon needed)
 
 ## Reading Order
