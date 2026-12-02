@@ -75,9 +75,13 @@ sudo umount /mnt/sagefs
     `swapoff`.
   - `size=8M` stopped writes at 8 MiB, and `nr_inodes=8` stopped the eighth
     file after the root inode.
-  - xattr, fallocate, mmap, truncate, splice, `O_TMPFILE`, ACL
+  - xattr, fallocate, mmap, truncate, splice in both directions, sendfile,
+    `copy_file_range`, `SEEK_DATA`/`SEEK_HOLE`, `O_TMPFILE`, ACL
     set/get/list/remove, ACL permission enforcement, chmod mask updates,
     default-ACL inheritance, and `rmmod` checks passed.
+  - VFS stress passed with concurrent writes, reads, truncate, fallocate,
+    xattr/ACL updates, stat/lseek, link/unlink, and mkdir/rmdir, plus
+    mmap-beyond-EOF SIGBUS and partial-page truncate checks.
 - This is still not suitable as a production `/tmp` replacement: ACLs are
   in-memory only, and block-device support (`get_tree_bdev`), on-disk
   superblock/inode parsing, and on-disk fsck are not implemented. The in-memory

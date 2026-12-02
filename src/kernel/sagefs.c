@@ -752,7 +752,17 @@ static int sagefs_mmap(struct file *file, struct vm_area_struct *vma)
 
 static loff_t sagefs_llseek(struct file *file, loff_t offset, int whence)
 {
-	sagefs_sync_size(file_inode(file));
+	struct inode *inode = file_inode(file);
+	struct sagefs_inode_info *ei = SAGEFS_I(inode);
+	loff_t ret;
+
+	sagefs_sync_size(inode);
+	if (ei->backing && (whence == SEEK_DATA || whence == SEEK_HOLE)) {
+		ret = vfs_llseek(ei->backing, offset, whence);
+		if (ret >= 0)
+			ret = vfs_setpos(file, ret, MAX_LFS_FILESIZE);
+		return ret;
+	}
 	return generic_file_llseek(file, offset, whence);
 }
 
@@ -1112,6 +1122,7 @@ static const struct file_operations sagefs_file_ops = {
 	.write_iter	= sagefs_file_write_iter,
 	.mmap		= sagefs_mmap,
 	.splice_read	= sagefs_splice_read,
+	.splice_write	= iter_file_splice_write,
 	.fallocate	= sagefs_fallocate,
 	.fsync		= noop_fsync,
 };
@@ -1382,4 +1393,4 @@ module_exit(sagefs_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("SageFS Contributors");
 MODULE_DESCRIPTION("SageFS Linux kernel filesystem driver");
-MODULE_VERSION("0.6.0");
+MODULE_VERSION("0.6.1");
