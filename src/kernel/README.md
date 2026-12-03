@@ -12,6 +12,10 @@ SageFS format.
 cd src/kernel
 make CC=clang LD=ld.lld
 sudo insmod sagefs.ko
+
+# Install for modprobe/systemd use
+sudo make modules_install
+sudo depmod -a
 ```
 
 ## Test

@@ -7,6 +7,11 @@ Test it in a disposable VM before enabling it on a host.
 ## Install
 
 ```bash
+# Build and install the module first
+(cd src/kernel && make CC=clang LD=ld.lld)
+sudo make -C src/kernel modules_install
+sudo depmod -a
+
 sudo install -m 0755 contrib/systemd/sagefs-tmp /usr/local/sbin/sagefs-tmp
 sudo install -m 0644 contrib/systemd/sagefs-tmp.service /etc/systemd/system/
 sudo systemctl mask tmp.mount
