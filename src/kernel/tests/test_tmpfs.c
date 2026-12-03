@@ -212,6 +212,14 @@ int main(void)
 	check(umount("/mnt6") == 0, "unmount /mnt6");
 	check(rmdir("/mnt6") == 0, "remove /mnt6");
 
+	check(mkdir("/mnt7", 0755) == 0, "create /mnt7");
+	check(mount_sagefs("/mnt7", "size=50") == 0,
+	      "mount with sub-page size");
+	check(statfs("/mnt7", &sfs) == 0 && sfs.f_blocks == 1,
+	      "sub-page size rounds up to one block");
+	check(umount("/mnt7") == 0, "unmount /mnt7");
+	check(rmdir("/mnt7") == 0, "remove /mnt7");
+
 	check(mount_sagefs("/tmp", "size=32M,nr_inodes=1024,mode=1777") == 0,
 	      "mount at /tmp");
 	check(stat("/tmp", &st) == 0 && (st.st_mode & 07777) == 01777,

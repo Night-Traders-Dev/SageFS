@@ -1331,6 +1331,8 @@ static int sagefs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		sbi->max_blocks = (unsigned long)min_t(u64,
 						      value >> PAGE_SHIFT,
 						      (u64)(MAX_LFS_FILESIZE >> PAGE_SHIFT));
+		if (value && !sbi->max_blocks)
+			sbi->max_blocks = 1;
 		sbi->seen |= SAGEFS_SEEN_BLOCKS;
 		return 0;
 	case Opt_nr_blocks:
