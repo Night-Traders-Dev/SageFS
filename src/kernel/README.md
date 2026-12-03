@@ -37,8 +37,8 @@ mkdir /mnt/sagefs/dir
 setfacl -d -m u:1000:r /mnt/sagefs/dir
 getfacl /mnt/sagefs/dir
 
-# Optional resource limits
-sudo mount -t sagefs -o size=64M,nr_inodes=4096 none /mnt/sagefs
+# tmpfs-style /tmp mount: sticky world-writable root, size limit
+sudo mount -t sagefs -o size=512M,nr_inodes=1M,mode=1777 none /mnt/sagefs
 sudo umount /mnt/sagefs
 ```
 
@@ -63,9 +63,11 @@ Kernel VFS regression tests live in `tests/`; build them with
   reclaimable and swappable instead of being pinned unevictable memory.
 - If tmpfs is unavailable, the driver falls back to unevictable page-cache
   data and logs a warning; the filesystem remains mountable but loses reclaim.
-- `size=` and `nr_inodes=` are enforced by the VFS counters and by the private
-  tmpfs mount. Defaults are half of RAM; `nr_inodes=0` means unlimited.
-  `statfs`/`df` and `show_options` report the configured limits and usage.
+- Mount options follow tmpfs semantics: `size=` accepts bytes or `%` and `0`
+  for unlimited; `nr_blocks=` is in pages; `nr_inodes=` defaults to half of
+  RAM and `0` means unlimited; `mode=` defaults to `1777` (sticky), and
+  `uid=`/`gid=` set the root owner. `noswap` is forwarded to the private
+  tmpfs backing. `statfs`/`df` and `show_options` report the configured values.
 - Extended attributes support the `user.*`, `trusted.*`, and `security.*`
   namespaces. POSIX access and default ACLs are supported in memory, including
   permission checks, `getfacl`/`setfacl`, ACL inheritance, `listxattr`, and
@@ -79,6 +81,10 @@ Kernel VFS regression tests live in `tests/`; build them with
     `swapoff`.
   - `size=8M` stopped writes at 8 MiB, and `nr_inodes=8` stopped the eighth
     file after the root inode.
+  - `test_tmpfs` passed default `1777` sticky-root permission checks as a
+    non-root user, custom `mode=`/`uid=`/`gid=`, `size=`/`nr_blocks=`/
+    `nr_inodes=`, `size=0` unlimited, percentage sizes, `noswap`, and
+    `show_options` reporting.
   - xattr, fallocate, mmap, truncate, splice in both directions, sendfile,
     `copy_file_range`, `SEEK_DATA`/`SEEK_HOLE`, `O_TMPFILE`, ACL
     set/get/list/remove, ACL permission enforcement, chmod mask updates,
@@ -86,8 +92,10 @@ Kernel VFS regression tests live in `tests/`; build them with
   - VFS stress passed with concurrent writes, reads, truncate, fallocate,
     xattr/ACL updates, stat/lseek, link/unlink, and mkdir/rmdir, plus
     mmap-beyond-EOF SIGBUS and partial-page truncate checks.
-- This is still not suitable as a production `/tmp` replacement: ACLs are
-  in-memory only, and block-device support (`get_tree_bdev`), on-disk
-  superblock/inode parsing, and on-disk fsck are not implemented. The in-memory
-  driver is useful for VFS testing and isolated tmpfs experiments; the on-disk
-  SageFS implementation remains the authoritative filesystem format.
+- The nodev driver now supports tmpfs-style `/tmp` mount options and sticky
+  directory semantics. It is still not a production `/tmp` replacement: ACLs
+  are in-memory only, mount-time size limits cannot be resized in place, and
+  block-device support (`get_tree_bdev`), on-disk superblock/inode parsing, and
+  on-disk fsck are not implemented. The in-memory driver is useful for VFS
+  testing and isolated tmpfs experiments; the on-disk SageFS implementation
+  remains the authoritative filesystem format.

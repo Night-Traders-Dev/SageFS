@@ -18,6 +18,9 @@ seconds and uses pthreads.
 
 - `test_acl`: access/default ACL set/get/list/remove, mode updates, permission
   enforcement, chmod mask updates, and default-ACL inheritance.
+- `test_tmpfs`: default 1777 sticky root, sticky-bit deletion rules,
+  `mode=`/`uid=`/`gid=`, `size=` (including percentages and `0`),
+  `nr_blocks=`/`nr_inodes=`, `noswap`, and `show_options` reporting.
 - `test_vfs`: splice in both directions, sendfile, `copy_file_range`,
   `SEEK_DATA`/`SEEK_HOLE`, mmap beyond EOF, partial-page truncate, file and
   directory rename, hardlinks, symlinks, and `rmdir` behavior.
@@ -39,7 +42,7 @@ make CC=clang LD=ld.lld
 rm -rf /tmp/sagefs-tests
 mkdir -p /tmp/sagefs-tests/{bin,dev,proc,sys,mnt}
 cp sagefs.ko /tmp/sagefs-tests/
-cp tests/test_acl tests/test_vfs tests/test_vfs2 tests/test_stress /tmp/sagefs-tests/
+cp tests/test_acl tests/test_tmpfs tests/test_vfs tests/test_vfs2 tests/test_stress /tmp/sagefs-tests/
 cp tests/init /tmp/sagefs-tests/init
 cp /path/to/static/busybox /tmp/sagefs-tests/bin/busybox
 for app in sh mount umount insmod rmmod poweroff; do

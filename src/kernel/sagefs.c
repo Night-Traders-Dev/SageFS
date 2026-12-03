@@ -21,6 +21,9 @@
 #include <linux/fs_context.h>
 #include <linux/fs_parser.h>
 #include <linux/mnt_idmapping.h>
+#include <linux/cred.h>
+#include <linux/uidgid.h>
+#include <linux/math64.h>
 #include <linux/highmem.h>
 #include <linux/seq_file.h>
 #include <linux/xattr.h>
@@ -56,6 +59,10 @@ struct sagefs_inode_info {
 struct sagefs_sb_info {
 	unsigned long max_blocks;
 	unsigned long max_inodes;
+	umode_t root_mode;
+	kuid_t root_uid;
+	kgid_t root_gid;
+	bool noswap;
 	atomic_long_t used_blocks;
 	atomic_long_t used_inodes;
 	struct vfsmount *backing_mnt;
@@ -440,7 +447,7 @@ static int sagefs_charge_blocks(struct super_block *sb, unsigned long nr)
 	long used;
 
 	used = atomic_long_add_return(nr, &sbi->used_blocks);
-	if ((unsigned long)used > sbi->max_blocks) {
+	if (sbi->max_blocks && (unsigned long)used > sbi->max_blocks) {
 		atomic_long_sub(nr, &sbi->used_blocks);
 		return -ENOSPC;
 	}
@@ -1169,6 +1176,16 @@ static int sagefs_show_options(struct seq_file *m, struct dentry *root)
 
 	seq_printf(m, ",size=%llu,nr_inodes=%lu",
 		   (unsigned long long)size, sbi->max_inodes);
+	if (sbi->root_mode != (0777 | S_ISVTX))
+		seq_printf(m, ",mode=%04o", sbi->root_mode & 07777);
+	if (!uid_eq(sbi->root_uid, GLOBAL_ROOT_UID))
+		seq_printf(m, ",uid=%u",
+			   from_kuid_munged(&init_user_ns, sbi->root_uid));
+	if (!gid_eq(sbi->root_gid, GLOBAL_ROOT_GID))
+		seq_printf(m, ",gid=%u",
+			   from_kgid_munged(&init_user_ns, sbi->root_gid));
+	if (sbi->noswap)
+		seq_puts(m, ",noswap");
 	return 0;
 }
 
@@ -1185,7 +1202,7 @@ static int sagefs_init_backing(struct sagefs_sb_info *sbi)
 {
 	struct file_system_type *type;
 	struct vfsmount *mnt;
-	char opts[160];
+	char opts[192];
 	u64 size;
 
 	if (!IS_ENABLED(CONFIG_SHMEM))
@@ -1202,8 +1219,10 @@ static int sagefs_init_backing(struct sagefs_sb_info *sbi)
 		return 0;
 	}
 
-	snprintf(opts, sizeof(opts), "size=%llu,nr_inodes=%lu,huge=never,mode=0755",
-		 (unsigned long long)size, sbi->max_inodes);
+	snprintf(opts, sizeof(opts),
+		 "size=%llu,nr_inodes=%lu,huge=never,mode=0755%s",
+		 (unsigned long long)size, sbi->max_inodes,
+		 sbi->noswap ? ",noswap" : "");
 	mnt = vfs_kern_mount(type, 0, "sagefs", opts);
 	if (type->owner)
 		module_put(type->owner);
@@ -1242,10 +1261,12 @@ static int sagefs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_d_flags		= DCACHE_DONTCACHE;
 	sb->s_time_gran		= 1;
 
-	root = sagefs_get_inode(sb, NULL, S_IFDIR | 0755, 0, &err);
+	root = sagefs_get_inode(sb, NULL, S_IFDIR | sbi->root_mode, 0, &err);
 	if (!root)
 		return err;
 
+	root->i_uid = sbi->root_uid;
+	root->i_gid = sbi->root_gid;
 	set_nlink(root, 2);
 	sb->s_root = d_make_root(root);
 	if (!sb->s_root)
@@ -1256,12 +1277,22 @@ static int sagefs_fill_super(struct super_block *sb, struct fs_context *fc)
 
 enum {
 	Opt_size,
+	Opt_nr_blocks,
 	Opt_nr_inodes,
+	Opt_mode,
+	Opt_uid,
+	Opt_gid,
+	Opt_noswap,
 };
 
 static const struct fs_parameter_spec sagefs_fs_parameters[] = {
 	fsparam_string("size", Opt_size),
+	fsparam_string("nr_blocks", Opt_nr_blocks),
 	fsparam_string("nr_inodes", Opt_nr_inodes),
+	fsparam_u32oct("mode", Opt_mode),
+	fsparam_uid("uid", Opt_uid),
+	fsparam_gid("gid", Opt_gid),
+	fsparam_flag("noswap", Opt_noswap),
 	{}
 };
 
@@ -1277,22 +1308,49 @@ static int sagefs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 	if (opt < 0)
 		return opt;
 
-	value = memparse(param->string, &end);
-	if (*end)
-		return -EINVAL;
-
 	switch (opt) {
 	case Opt_size:
-		if (!value)
+		value = memparse(param->string, &end);
+		if (*end == '%') {
+			value <<= PAGE_SHIFT;
+			value *= totalram_pages();
+			do_div(value, 100);
+			end++;
+		}
+		if (*end)
 			return -EINVAL;
 		sbi->max_blocks = (unsigned long)min_t(u64,
 						      value >> PAGE_SHIFT,
 						      (u64)(MAX_LFS_FILESIZE >> PAGE_SHIFT));
-		if (!sbi->max_blocks)
-			sbi->max_blocks = 1;
+		return 0;
+	case Opt_nr_blocks:
+		value = memparse(param->string, &end);
+		if (*end)
+			return -EINVAL;
+		sbi->max_blocks = (unsigned long)min_t(u64, value,
+						      (u64)(MAX_LFS_FILESIZE >> PAGE_SHIFT));
 		return 0;
 	case Opt_nr_inodes:
+		value = memparse(param->string, &end);
+		if (*end)
+			return -EINVAL;
 		sbi->max_inodes = (unsigned long)min_t(u64, value, ULONG_MAX);
+		return 0;
+	case Opt_mode:
+		sbi->root_mode = result.uint_32 & 07777;
+		return 0;
+	case Opt_uid:
+		if (!kuid_has_mapping(fc->user_ns, result.uid))
+			return -EINVAL;
+		sbi->root_uid = result.uid;
+		return 0;
+	case Opt_gid:
+		if (!kgid_has_mapping(fc->user_ns, result.gid))
+			return -EINVAL;
+		sbi->root_gid = result.gid;
+		return 0;
+	case Opt_noswap:
+		sbi->noswap = true;
 		return 0;
 	default:
 		return -EINVAL;
@@ -1330,6 +1388,9 @@ static int sagefs_init_fs_context(struct fs_context *fc)
 	sbi->max_inodes = totalram_pages() / 2;
 	if (!sbi->max_inodes)
 		sbi->max_inodes = 1;
+	sbi->root_mode = 0777 | S_ISVTX;
+	sbi->root_uid = current_fsuid();
+	sbi->root_gid = current_fsgid();
 	atomic_long_set(&sbi->used_blocks, 0);
 	atomic_long_set(&sbi->used_inodes, 0);
 

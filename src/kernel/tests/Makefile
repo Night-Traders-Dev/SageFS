@@ -1,6 +1,6 @@
 CC ?= gcc
 CFLAGS ?= -O2 -static -pthread -Wall -Wextra
-TESTS := test_acl test_vfs test_vfs2 test_stress
+TESTS := test_acl test_tmpfs test_vfs test_vfs2 test_stress
 
 all: $(TESTS)
 
