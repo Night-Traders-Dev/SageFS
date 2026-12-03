@@ -42,6 +42,10 @@ sudo mount -t sagefs -o size=64M,nr_inodes=4096 none /mnt/sagefs
 sudo umount /mnt/sagefs
 ```
 
+Kernel VFS regression tests live in `tests/`; build them with
+`make -C tests` and run them in the QEMU initramfs described in
+`tests/README.md`.
+
 ## Dependencies
 
 - Linux kernel headers 7.1.x (Debian Sid)

@@ -77,9 +77,9 @@ kernel memory, while regular-file data is backed by a private tmpfs mount throug
 so page cache is reclaimable and swappable. POSIX access/default ACLs and ACL inheritance
 are supported in memory. VFS hardening checks cover splice, sendfile,
 `copy_file_range`, `SEEK_DATA`/`SEEK_HOLE`, mmap-beyond-EOF SIGBUS, partial-page
-truncate, and concurrent data/metadata stress. It does not currently read the on-disk
-SageFS format; block-device support remains future work. See `src/kernel/README.md` for
-current status.
+truncate, and concurrent data/metadata stress. Reproducible sources are under
+`src/kernel/tests/`. It does not currently read the on-disk SageFS format;
+block-device support remains future work. See `src/kernel/README.md` for current status.
 
 ### Current Architecture
 

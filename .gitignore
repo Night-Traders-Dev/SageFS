@@ -3,6 +3,11 @@ __pycache__
 *.svm
 *.c
 !src/kernel/*.c
+!src/kernel/tests/*.c
+src/kernel/tests/test_acl
+src/kernel/tests/test_vfs
+src/kernel/tests/test_vfs2
+src/kernel/tests/test_stress
 bytecode
 *.ko
 *.[ao]

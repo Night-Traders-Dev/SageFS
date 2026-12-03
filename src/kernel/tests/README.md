@@ -1,0 +1,62 @@
+# SageFS Kernel VFS Tests
+
+These static userspace tests exercise the mounted `sagefs` filesystem under
+`/mnt`. They are intended to run inside a minimal QEMU guest with the freshly
+built `sagefs.ko`.
+
+## Build
+
+```bash
+cd src/kernel/tests
+make
+```
+
+The resulting binaries are statically linked. `test_stress` runs for eight
+seconds and uses pthreads.
+
+## Coverage
+
+- `test_acl`: access/default ACL set/get/list/remove, mode updates, permission
+  enforcement, chmod mask updates, and default-ACL inheritance.
+- `test_vfs`: splice in both directions, sendfile, `copy_file_range`,
+  `SEEK_DATA`/`SEEK_HOLE`, mmap beyond EOF, partial-page truncate, file and
+  directory rename, hardlinks, symlinks, and `rmdir` behavior.
+- `test_vfs2`: offset copies/splice/sendfile, open-unlink, rename-while-open,
+  `MAP_PRIVATE`, sync/fadvise, `RENAME_EXCHANGE`, and xattr/ACL preservation
+  across rename.
+- `test_stress`: concurrent writes, reads, truncate, fallocate, xattr/ACL
+  updates, stat/lseek, link/unlink, and mkdir/rmdir.
+
+## QEMU Initramfs
+
+The `init` script expects `sagefs.ko`, the test binaries, and a static busybox
+at `/bin/busybox` in the initramfs. Create it with:
+
+```bash
+cd src/kernel
+make CC=clang LD=ld.lld
+
+rm -rf /tmp/sagefs-tests
+mkdir -p /tmp/sagefs-tests/{bin,dev,proc,sys,mnt}
+cp sagefs.ko /tmp/sagefs-tests/
+cp tests/test_acl tests/test_vfs tests/test_vfs2 tests/test_stress /tmp/sagefs-tests/
+cp tests/init /tmp/sagefs-tests/init
+cp /path/to/static/busybox /tmp/sagefs-tests/bin/busybox
+for app in sh mount umount insmod rmmod poweroff; do
+	ln -sf busybox /tmp/sagefs-tests/bin/$app
+done
+chmod +x /tmp/sagefs-tests/init
+
+cd /tmp/sagefs-tests
+find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9 \
+	> /tmp/sagefs-tests.cpio.gz
+
+qemu-system-x86_64 -enable-kvm -cpu host -m 512M \
+	-kernel /boot/vmlinuz-7.1.5-x64v2-xanmod1 \
+	-initrd /tmp/sagefs-tests.cpio.gz \
+	-append 'console=ttyS0 rdinit=/init panic=-1 loglevel=4' \
+	-nographic -no-reboot
+```
+
+A successful run ends with `=== all tests done ===`, `=== unmounted ===`,
+`=== rmmod ok ===`, and `reboot: Power down`.
