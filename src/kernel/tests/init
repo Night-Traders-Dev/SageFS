@@ -5,10 +5,12 @@ mount -t sysfs none /sys
 mount -t devtmpfs none /dev
 insmod /sagefs.ko || { echo "INSMOD FAILED"; poweroff -f; }
 mount -t sagefs -o size=64M,nr_inodes=4096 none /mnt || { echo "MOUNT FAILED"; poweroff -f; }
-for t in test_acl test_tmpfs test_vfs test_vfs2 test_stress; do
+for t in test_acl test_tmpfs test_vfs test_vfs2; do
 	echo "=== running $t ==="
 	/$t || echo "=== $t FAILED ==="
 done
+echo "=== running test_stress ==="
+/test_stress 20 || echo "=== test_stress FAILED ==="
 echo "=== all tests done ==="
 umount /mnt && echo "=== unmounted ==="
 rmmod sagefs && echo "=== rmmod ok ==="

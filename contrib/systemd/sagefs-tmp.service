@@ -1,0 +1,16 @@
+[Unit]
+Description=Mount /tmp with SageFS (tmpfs fallback)
+ConditionPathIsSymbolicLink=!/tmp
+DefaultDependencies=no
+Conflicts=umount.target
+Before=local-fs.target umount.target
+After=swap.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sagefs-tmp
+RemainAfterExit=yes
+TimeoutStartSec=30s
+
+[Install]
+WantedBy=local-fs.target

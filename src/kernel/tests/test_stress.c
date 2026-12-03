@@ -247,10 +247,68 @@ static void *namespace_thread(void *arg)
 	return NULL;
 }
 
-int main(void)
+static void *file_churn_thread(void *arg)
 {
-	pthread_t threads[9];
+	uint32_t seed = (uintptr_t)arg + 37;
+	char path[64];
+	char newpath[64];
+	char buf[4096];
 	int fd;
+
+	memset(buf, 'C', sizeof(buf));
+	while (!stop) {
+		unsigned int n = next_rand(&seed);
+
+		snprintf(path, sizeof(path), "/mnt/churn_%u", n);
+		fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+		if (fd < 0) {
+			if (errno != EEXIST)
+				fail("stress churn create");
+			continue;
+		}
+		if (write(fd, buf, sizeof(buf)) != (ssize_t)sizeof(buf))
+			fail("stress churn write");
+		close(fd);
+		snprintf(newpath, sizeof(newpath), "/mnt/churn_r_%u", n);
+		if (rename(path, newpath) < 0)
+			fail("stress churn rename");
+		if (unlink(newpath) < 0)
+			fail("stress churn unlink");
+	}
+	return NULL;
+}
+
+static void *symlink_thread(void *arg)
+{
+	uint32_t seed = (uintptr_t)arg + 41;
+	char path[64];
+	char buf[64];
+
+	while (!stop) {
+		snprintf(path, sizeof(path), "/mnt/sym_%u", next_rand(&seed));
+		if (symlink(FILE_PATH, path) == 0) {
+			if (readlink(path, buf, sizeof(buf)) < 0)
+				fail("stress readlink");
+			if (unlink(path) < 0)
+				fail("stress unlink symlink");
+		} else if (errno != EEXIST) {
+			fail("stress symlink");
+		}
+	}
+	return NULL;
+}
+
+int main(int argc, char **argv)
+{
+	pthread_t threads[11];
+	int seconds = 8;
+	int fd;
+
+	if (argc > 1) {
+		seconds = atoi(argv[1]);
+		if (seconds < 1)
+			seconds = 1;
+	}
 
 	fd = open(FILE_PATH, O_CREAT | O_RDWR | O_TRUNC, 0600);
 	if (fd < 0) {
@@ -273,10 +331,12 @@ int main(void)
 	pthread_create(&threads[6], NULL, acl_thread, (void *)7);
 	pthread_create(&threads[7], NULL, stat_thread, (void *)8);
 	pthread_create(&threads[8], NULL, namespace_thread, (void *)9);
+	pthread_create(&threads[9], NULL, file_churn_thread, (void *)10);
+	pthread_create(&threads[10], NULL, symlink_thread, (void *)11);
 
-	sleep(8);
+	sleep(seconds);
 	stop = 1;
-	for (int i = 0; i < 9; i++)
+	for (int i = 0; i < 11; i++)
 		pthread_join(threads[i], NULL);
 
 	removexattr(FILE_PATH, ACL_ACCESS);

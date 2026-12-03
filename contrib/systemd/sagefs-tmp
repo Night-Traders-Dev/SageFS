@@ -1,0 +1,27 @@
+#!/bin/sh
+# Mount /tmp with SageFS, falling back to tmpfs if the module or mount fails.
+set -u
+
+if [ -L /tmp ]; then
+	echo "sagefs-tmp: /tmp is a symlink, refusing to mount over it" >&2
+	exit 1
+fi
+
+if grep -q ' /tmp ' /proc/mounts; then
+	exit 0
+fi
+
+mkdir -p /tmp || exit 1
+
+size=${SAGEFS_TMP_SIZE:-512M}
+inodes=${SAGEFS_TMP_INODES:-1M}
+mode=${SAGEFS_TMP_MODE:-1777}
+opts="size=$size,nr_inodes=$inodes,mode=$mode,nosuid,nodev,noexec"
+
+if modprobe sagefs 2>/dev/null &&
+   mount -t sagefs -o "$opts" none /tmp; then
+	exit 0
+fi
+
+echo "sagefs-tmp: SageFS mount failed, falling back to tmpfs" >&2
+mount -t tmpfs -o "$opts" tmpfs /tmp

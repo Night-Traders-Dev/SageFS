@@ -88,15 +88,18 @@ Kernel VFS regression tests live in `tests/`; build them with
     non-root user, custom `mode=`/`uid=`/`gid=`, `size=`/`nr_blocks=`/
     `nr_inodes=`, `size=0` unlimited, percentage sizes, `noswap`,
     `show_options` reporting, remount size/inode updates including rejection
-    below current usage, and a real `/tmp` mount exercised as a non-root user
-    with `mkstemp`/rename/unlink.
+    below current usage, symlink page accounting against `size=`, and a real
+    `/tmp` mount exercised as a non-root user with `mkstemp`/rename/unlink.
   - xattr, fallocate, mmap, truncate, splice in both directions, sendfile,
     `copy_file_range`, `SEEK_DATA`/`SEEK_HOLE`, `O_TMPFILE`, ACL
     set/get/list/remove, ACL permission enforcement, chmod mask updates,
     default-ACL inheritance, and `rmmod` checks passed.
   - VFS stress passed with concurrent writes, reads, truncate, fallocate,
-    xattr/ACL updates, stat/lseek, link/unlink, and mkdir/rmdir, plus
-    mmap-beyond-EOF SIGBUS and partial-page truncate checks.
+    xattr/ACL updates, stat/lseek, link/unlink, mkdir/rmdir, file
+    create/rename/unlink churn, and symlink churn, plus mmap-beyond-EOF SIGBUS
+    and partial-page truncate checks.
+- An optional systemd early-boot example with a tmpfs fallback lives in
+  [`contrib/systemd/`](../../contrib/systemd/README.md).
 - The nodev driver now supports tmpfs-style `/tmp` mount options, sticky
   directory semantics, and remount updates for size/inode limits. It is still
   not a production `/tmp` replacement: ACLs are in-memory only, remount cannot
@@ -105,3 +108,20 @@ Kernel VFS regression tests live in `tests/`; build them with
   in-memory driver is useful for VFS testing and isolated tmpfs experiments;
   the on-disk SageFS implementation remains the authoritative filesystem
   format.
+
+## Production Readiness
+
+SageFS is not yet a drop-in production `/tmp` replacement. Before using it on
+a host:
+
+- Set explicit `size=` and `nr_inodes=` limits; never use `size=0`.
+- Mount with `nosuid,nodev,noexec` and keep the default `mode=1777`.
+- Test the systemd fallback in a disposable VM and confirm the host still
+  boots if `sagefs.ko` is missing or the mount fails.
+- Run a long soak with memory pressure and swap, plus security/mount-option
+  testing. The current suite includes a 20-second stress run, not an
+  `xfstests`/`fsstress` qualification.
+- Treat all contents as volatile: this driver has no on-disk format, fsck, or
+  crash recovery. Reboots and module unloads lose data.
+- Pin the module to the exact kernel build and monitor `dmesg` for `ENOSPC`,
+  allocation failures, or warnings.

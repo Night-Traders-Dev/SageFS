@@ -108,15 +108,24 @@ int main(void)
 	}
 
 	write_file("/mnt/mmap", "mmap-data");
+	{
+		struct timespec oldts[2] = { { 0, 0 }, { 0, 0 } };
+
+		utimensat(AT_FDCWD, "/mnt/mmap", oldts, 0);
+	}
 	dst = open("/mnt/mmap", O_RDWR);
 	check(dst >= 0, "open mmap file");
 	if (dst >= 0) {
 		char *m = mmap(NULL, 9, PROT_READ | PROT_WRITE, MAP_SHARED, dst, 0);
 		check(m != MAP_FAILED, "mmap file");
 		if (m != MAP_FAILED) {
+			struct stat after;
+
 			check(memcmp(m, "mmap-data", 9) == 0, "mmap contents");
 			m[0] = 'M';
 			check(msync(m, 9, MS_SYNC) == 0, "msync mmap");
+			check(stat("/mnt/mmap", &after) == 0 && after.st_mtime > 0,
+			      "mmap write updates mtime");
 			munmap(m, 9);
 			check_file("/mnt/mmap", "Mmap-data");
 		}

@@ -11,8 +11,8 @@ cd src/kernel/tests
 make
 ```
 
-The resulting binaries are statically linked. `test_stress` runs for eight
-seconds and uses pthreads.
+The resulting binaries are statically linked. `test_stress` uses pthreads and
+accepts an optional duration in seconds (default 8; the QEMU init uses 20).
 
 ## Coverage
 
@@ -21,7 +21,8 @@ seconds and uses pthreads.
 - `test_tmpfs`: default 1777 sticky root, sticky-bit deletion rules,
   `mode=`/`uid=`/`gid=`, `size=` (including percentages and `0`),
   `nr_blocks=`/`nr_inodes=`, `noswap`, `show_options` reporting, remount
-  size/inode updates with usage checks, and a non-root `/tmp` workload.
+  size/inode updates with usage checks, symlink page accounting against the
+  size limit, and a non-root `/tmp` workload.
 - `test_vfs`: splice in both directions, sendfile, `copy_file_range`,
   `SEEK_DATA`/`SEEK_HOLE`, mmap beyond EOF, partial-page truncate, file and
   directory rename, hardlinks, symlinks, and `rmdir` behavior.
@@ -29,7 +30,8 @@ seconds and uses pthreads.
   `MAP_PRIVATE`, sync/fadvise, `RENAME_EXCHANGE`, and xattr/ACL preservation
   across rename.
 - `test_stress`: concurrent writes, reads, truncate, fallocate, xattr/ACL
-  updates, stat/lseek, link/unlink, and mkdir/rmdir.
+  updates, stat/lseek, link/unlink, mkdir/rmdir, file create/rename/unlink
+  churn, and symlink churn.
 
 ## QEMU Initramfs
 

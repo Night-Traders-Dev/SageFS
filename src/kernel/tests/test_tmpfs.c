@@ -220,6 +220,34 @@ int main(void)
 	check(umount("/mnt7") == 0, "unmount /mnt7");
 	check(rmdir("/mnt7") == 0, "remove /mnt7");
 
+	check(mkdir("/mnt8", 0755) == 0, "create /mnt8");
+	check(mount_sagefs("/mnt8", "size=4097") == 0,
+	      "mount with non-page-aligned size");
+	check(statfs("/mnt8", &sfs) == 0 && sfs.f_blocks == 2,
+	      "non-page-aligned size rounds up");
+	check(umount("/mnt8") == 0, "unmount /mnt8");
+	check(rmdir("/mnt8") == 0, "remove /mnt8");
+
+	check(mkdir("/mnt9", 0755) == 0, "create /mnt9");
+	check(mount_sagefs("/mnt9", "size=4096,nr_inodes=8") == 0,
+	      "mount symlink accounting filesystem");
+	check(statfs("/mnt9", &sfs) == 0 && sfs.f_bfree == 1,
+	      "initial symlink accounting free blocks");
+	check(symlink("target", "/mnt9/sym1") == 0, "create accounted symlink");
+	check(statfs("/mnt9", &sfs) == 0 && sfs.f_bfree == 0,
+	      "symlink page charged against size");
+	errno = 0;
+	check(symlink("target", "/mnt9/sym2") != 0 && errno == ENOSPC,
+	      "size limit applies to symlink pages");
+	check(unlink("/mnt9/sym1") == 0, "unlink accounted symlink");
+	check(statfs("/mnt9", &sfs) == 0 && sfs.f_bfree == 1,
+	      "symlink page freed");
+	check(symlink("target", "/mnt9/sym2") == 0,
+	      "symlink succeeds after space is freed");
+	check(unlink("/mnt9/sym2") == 0, "unlink second symlink");
+	check(umount("/mnt9") == 0, "unmount /mnt9");
+	check(rmdir("/mnt9") == 0, "remove /mnt9");
+
 	check(mount_sagefs("/tmp", "size=32M,nr_inodes=1024,mode=1777") == 0,
 	      "mount at /tmp");
 	check(stat("/tmp", &st) == 0 && (st.st_mode & 07777) == 01777,

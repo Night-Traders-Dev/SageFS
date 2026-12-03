@@ -369,6 +369,11 @@ static int sagefs_xattr_set(const struct xattr_handler *handler,
 	}
 	mutex_unlock(&ei->xattr_lock);
 
+	if (!ret) {
+		inode_set_ctime_current(inode);
+		if (IS_I_VERSION(inode))
+			inode_inc_iversion(inode);
+	}
 	kvfree(copy);
 	return ret;
 }
@@ -751,6 +756,7 @@ static vm_fault_t sagefs_fault(struct vm_fault *vmf)
 static const struct vm_operations_struct sagefs_vm_ops = {
 	.fault		= sagefs_fault,
 	.map_pages	= filemap_map_pages,
+	.page_mkwrite	= filemap_page_mkwrite,
 };
 
 static int sagefs_mmap(struct file *file, struct vm_area_struct *vma)
@@ -1146,17 +1152,16 @@ static const struct file_operations sagefs_file_ops = {
 static int sagefs_statfs(struct dentry *dentry, struct kstatfs *buf)
 {
 	struct sagefs_sb_info *sbi = dentry->d_sb->s_fs_info;
-	unsigned long used_blocks;
+	unsigned long used_blocks =
+		(unsigned long)atomic_long_read(&sbi->used_blocks);
 	unsigned long used_inodes = (unsigned long)atomic_long_read(&sbi->used_inodes);
 
 	if (sbi->backing_mnt) {
 		struct shmem_sb_info *backing_sbi =
 			sbi->backing_mnt->mnt_sb->s_fs_info;
 
-		used_blocks = (unsigned long)percpu_counter_sum_positive(
+		used_blocks += (unsigned long)percpu_counter_sum_positive(
 			&backing_sbi->used_blocks);
-	} else {
-		used_blocks = (unsigned long)atomic_long_read(&sbi->used_blocks);
 	}
 
 	buf->f_type = SAGEFS_MAGIC;
@@ -1331,10 +1336,8 @@ static int sagefs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		if (*end)
 			return -EINVAL;
 		sbi->max_blocks = (unsigned long)min_t(u64,
-						      value >> PAGE_SHIFT,
+						      DIV_ROUND_UP_ULL(value, PAGE_SIZE),
 						      (u64)(MAX_LFS_FILESIZE >> PAGE_SHIFT));
-		if (value && !sbi->max_blocks)
-			sbi->max_blocks = 1;
 		sbi->seen |= SAGEFS_SEEN_BLOCKS;
 		return 0;
 	case Opt_nr_blocks:
@@ -1391,10 +1394,10 @@ static int sagefs_reconfigure(struct fs_context *fc)
 	if ((new->seen & SAGEFS_SEEN_BLOCKS) && new->max_blocks) {
 		if (!sbi->max_blocks)
 			return invalfc(fc, "cannot retroactively limit size");
-		used_blocks = backing_sbi ?
-			(unsigned long)percpu_counter_sum_positive(
-				&backing_sbi->used_blocks) :
-			(unsigned long)atomic_long_read(&sbi->used_blocks);
+		used_blocks = (unsigned long)atomic_long_read(&sbi->used_blocks);
+		if (backing_sbi)
+			used_blocks += (unsigned long)percpu_counter_sum_positive(
+				&backing_sbi->used_blocks);
 		if (used_blocks > new->max_blocks)
 			return invalfc(fc, "size is smaller than current usage");
 	}
@@ -1520,6 +1523,8 @@ static void __exit sagefs_exit(void)
 module_init(sagefs_init);
 module_exit(sagefs_exit);
 
+MODULE_ALIAS_FS("sagefs");
+MODULE_SOFTDEP("pre: tmpfs");
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("SageFS Contributors");
 MODULE_DESCRIPTION("SageFS Linux kernel filesystem driver");
