@@ -61,8 +61,9 @@ Kernel VFS regression tests live in `tests/`; build them with
 - Regular-file data is backed by a private tmpfs mount created with
   `vfs_kern_mount()` and `shmem_file_setup_with_mnt()`. Page cache is therefore
   reclaimable and swappable instead of being pinned unevictable memory.
-- If tmpfs is unavailable, the driver falls back to unevictable page-cache
-  data and logs a warning; the filesystem remains mountable but loses reclaim.
+- Mounting fails with `-ENODEV` if `CONFIG_SHMEM` or the private tmpfs
+  backing is unavailable. There is no unevictable page-cache fallback, so a
+  successful mount always has reclaimable/swappable regular-file data.
 - Mount options follow tmpfs semantics: `size=` accepts bytes or `%` and `0`
   for unlimited; `nr_blocks=` is in pages; `nr_inodes=` defaults to half of
   RAM and `0` means unlimited; `mode=` defaults to `1777` (sticky), and

@@ -1214,8 +1214,10 @@ static int sagefs_init_backing(struct sagefs_sb_info *sbi)
 	char opts[192];
 	u64 size;
 
-	if (!IS_ENABLED(CONFIG_SHMEM))
-		return 0;
+	if (!IS_ENABLED(CONFIG_SHMEM)) {
+		pr_err("sagefs: CONFIG_SHMEM is required\n");
+		return -ENODEV;
+	}
 
 	if (sbi->max_blocks > (unsigned long)(LLONG_MAX >> PAGE_SHIFT))
 		size = LLONG_MAX;
@@ -1224,8 +1226,8 @@ static int sagefs_init_backing(struct sagefs_sb_info *sbi)
 
 	type = get_fs_type("tmpfs");
 	if (!type) {
-		pr_warn("sagefs: tmpfs is unavailable, using memory backing\n");
-		return 0;
+		pr_err("sagefs: tmpfs is required for shmem backing\n");
+		return -ENODEV;
 	}
 
 	snprintf(opts, sizeof(opts),
@@ -1236,9 +1238,9 @@ static int sagefs_init_backing(struct sagefs_sb_info *sbi)
 	if (type->owner)
 		module_put(type->owner);
 	if (IS_ERR(mnt)) {
-		pr_warn("sagefs: failed to create tmpfs backing: %ld\n",
-			PTR_ERR(mnt));
-		return 0;
+		pr_err("sagefs: failed to create tmpfs backing: %ld\n",
+		       PTR_ERR(mnt));
+		return PTR_ERR(mnt);
 	}
 
 	sbi->backing_mnt = mnt;
