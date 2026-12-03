@@ -98,6 +98,9 @@ Kernel VFS regression tests live in `tests/`; build them with
     xattr/ACL updates, stat/lseek, link/unlink, mkdir/rmdir, file
     create/rename/unlink churn, and symlink churn, plus mmap-beyond-EOF SIGBUS
     and partial-page truncate checks.
+  - A 60-second stress soak passed after explicitly initializing the per-inode
+    backing pointer; the first 60-second run exposed a stale-pointer GPF in
+    `fput()` during unlink.
 - An optional systemd early-boot example with a tmpfs fallback lives in
   [`contrib/systemd/`](../../contrib/systemd/README.md).
 - The nodev driver now supports tmpfs-style `/tmp` mount options, sticky

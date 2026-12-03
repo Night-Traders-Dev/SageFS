@@ -13,6 +13,7 @@ make
 
 The resulting binaries are statically linked. `test_stress` uses pthreads and
 accepts an optional duration in seconds (default 8; the QEMU init uses 20).
+Run at least one 60-second soak before release.
 
 ## Coverage
 

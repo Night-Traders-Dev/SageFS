@@ -131,6 +131,7 @@ static void sagefs_inode_init_once(void *data)
 	struct sagefs_inode_info *ei = data;
 
 	inode_init_once(&ei->vfs_inode);
+	ei->backing = NULL;
 	INIT_LIST_HEAD(&ei->xattrs);
 	mutex_init(&ei->xattr_lock);
 #ifdef CONFIG_FS_POSIX_ACL
@@ -981,6 +982,7 @@ static struct inode *sagefs_get_inode(struct super_block *sb,
 
 	*errp = 0;
 	ei = SAGEFS_I(inode);
+	ei->backing = NULL;
 
 	inode->i_ino = get_next_ino();
 	inode_init_owner(&nop_mnt_idmap, inode, dir, inode_mode);
