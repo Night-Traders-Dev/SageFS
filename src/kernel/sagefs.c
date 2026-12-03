@@ -456,6 +456,30 @@ static const struct xattr_handler * const sagefs_xattr_handlers[] = {
 	NULL,
 };
 
+static void sagefs_update_backing_limit(struct sagefs_sb_info *sbi)
+{
+	struct shmem_sb_info *backing_sbi;
+	unsigned long limit;
+
+	if (!sbi->backing_mnt)
+		return;
+
+	backing_sbi = sbi->backing_mnt->mnt_sb->s_fs_info;
+	if (!sbi->max_blocks) {
+		limit = 0;
+	} else {
+		unsigned long nonbacked =
+			(unsigned long)atomic_long_read(&sbi->used_blocks);
+
+		limit = nonbacked < sbi->max_blocks ?
+			sbi->max_blocks - nonbacked : 1;
+	}
+
+	raw_spin_lock(&backing_sbi->stat_lock);
+	backing_sbi->max_blocks = limit;
+	raw_spin_unlock(&backing_sbi->stat_lock);
+}
+
 static int sagefs_charge_blocks(struct super_block *sb, unsigned long nr)
 {
 	struct sagefs_sb_info *sbi = sb->s_fs_info;
@@ -466,6 +490,20 @@ static int sagefs_charge_blocks(struct super_block *sb, unsigned long nr)
 		atomic_long_sub(nr, &sbi->used_blocks);
 		return -ENOSPC;
 	}
+	if (sbi->max_blocks && sbi->backing_mnt) {
+		struct shmem_sb_info *backing_sbi =
+			sbi->backing_mnt->mnt_sb->s_fs_info;
+		unsigned long backing_used =
+			(unsigned long)percpu_counter_sum_positive(
+				&backing_sbi->used_blocks);
+
+		if (backing_used > sbi->max_blocks ||
+		    (unsigned long)used > sbi->max_blocks - backing_used) {
+			atomic_long_sub(nr, &sbi->used_blocks);
+			return -ENOSPC;
+		}
+	}
+	sagefs_update_backing_limit(sbi);
 
 	return 0;
 }
@@ -553,6 +591,7 @@ static void sagefs_free_folio(struct folio *folio)
 
 	if (sbi) {
 		atomic_long_dec(&sbi->used_blocks);
+		sagefs_update_backing_limit(sbi);
 		folio->private = NULL;
 	}
 }
@@ -1416,12 +1455,8 @@ static int sagefs_reconfigure(struct fs_context *fc)
 		return invalfc(fc, "cannot enable noswap on remount");
 
 	if ((new->seen & SAGEFS_SEEN_BLOCKS) && new->max_blocks) {
-		if (backing_sbi) {
-			raw_spin_lock(&backing_sbi->stat_lock);
-			backing_sbi->max_blocks = new->max_blocks;
-			raw_spin_unlock(&backing_sbi->stat_lock);
-		}
 		sbi->max_blocks = new->max_blocks;
+		sagefs_update_backing_limit(sbi);
 	}
 
 	if ((new->seen & SAGEFS_SEEN_INODES) && new->max_inodes)

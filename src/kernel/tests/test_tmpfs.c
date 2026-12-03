@@ -288,6 +288,40 @@ int main(void)
 	check(umount("/mnt10") == 0, "unmount /mnt10");
 	check(rmdir("/mnt10") == 0, "remove /mnt10");
 
+	check(mkdir("/mnt11", 0755) == 0, "create /mnt11");
+	check(mount_sagefs("/mnt11", "size=8192,nr_inodes=8") == 0,
+	      "mount combined size accounting filesystem");
+	check(statfs("/mnt11", &sfs) == 0 && sfs.f_bfree == 2,
+	      "initial combined free blocks");
+	check(symlink("target", "/mnt11/sym") == 0,
+	      "create combined symlink");
+	check(statfs("/mnt11", &sfs) == 0 && sfs.f_bfree == 1,
+	      "symlink reduces combined free blocks");
+	fd = open("/mnt11/file", O_CREAT | O_EXCL | O_WRONLY, 0600);
+	check(fd >= 0, "create combined data file");
+	if (fd >= 0) {
+		char buf[4096];
+
+		memset(buf, 'x', sizeof(buf));
+		check(write(fd, buf, sizeof(buf)) == sizeof(buf),
+		      "write combined data block");
+		check(statfs("/mnt11", &sfs) == 0 && sfs.f_bfree == 0,
+		      "symlink and data share the size limit");
+		errno = 0;
+		check(write(fd, buf, sizeof(buf)) != sizeof(buf) &&
+		      errno == ENOSPC,
+		      "combined size limit rejects extra data");
+		close(fd);
+	}
+	check(unlink("/mnt11/file") == 0, "unlink combined data file");
+	check(statfs("/mnt11", &sfs) == 0 && sfs.f_bfree == 1,
+	      "data block freed from combined limit");
+	check(unlink("/mnt11/sym") == 0, "unlink combined symlink");
+	check(statfs("/mnt11", &sfs) == 0 && sfs.f_bfree == 2,
+	      "symlink block freed from combined limit");
+	check(umount("/mnt11") == 0, "unmount /mnt11");
+	check(rmdir("/mnt11") == 0, "remove /mnt11");
+
 	check(mount_sagefs("/tmp", "size=32M,nr_inodes=1024,mode=1777") == 0,
 	      "mount at /tmp");
 	check(stat("/tmp", &st) == 0 && (st.st_mode & 07777) == 01777,
