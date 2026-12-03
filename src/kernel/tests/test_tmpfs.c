@@ -45,6 +45,29 @@ static int mounts_contain(const char *target, const char *needle)
 	return 0;
 }
 
+static void child_tmp_workload(void)
+{
+	char path[] = "/tmp/sagefs-XXXXXX";
+	int fd;
+
+	if (setgid(1000) || setuid(1000))
+		_exit(10);
+
+	fd = mkstemp(path);
+	if (fd < 0)
+		_exit(11);
+	if (write(fd, "tmp", 3) != 3)
+		_exit(12);
+	close(fd);
+
+	if (rename(path, "/tmp/sagefs-renamed") != 0)
+		_exit(13);
+	if (unlink("/tmp/sagefs-renamed") != 0)
+		_exit(14);
+
+	_exit(0);
+}
+
 static void child_permission_checks(void)
 {
 	int fd;
@@ -188,6 +211,21 @@ int main(void)
 	check(unlink("/mnt6/file") == 0, "unlink remount test file");
 	check(umount("/mnt6") == 0, "unmount /mnt6");
 	check(rmdir("/mnt6") == 0, "remove /mnt6");
+
+	check(mount_sagefs("/tmp", "size=32M,nr_inodes=1024,mode=1777") == 0,
+	      "mount at /tmp");
+	check(stat("/tmp", &st) == 0 && (st.st_mode & 07777) == 01777,
+	      "mounted /tmp is sticky world-writable");
+	pid = fork();
+	check(pid >= 0, "fork /tmp workload");
+	if (pid == 0)
+		child_tmp_workload();
+	if (pid > 0) {
+		check(waitpid(pid, &status, 0) == pid, "wait /tmp workload");
+		check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		      "non-root mkstemp/rename/unlink in /tmp");
+	}
+	check(umount("/tmp") == 0, "unmount /tmp");
 
 	check(unlink("/mnt/root-owned") == 0, "unlink root-owned file");
 	check(rmdir("/mnt/rootdir") == 0, "remove root-owned directory");

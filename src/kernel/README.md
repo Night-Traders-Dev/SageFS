@@ -86,8 +86,9 @@ Kernel VFS regression tests live in `tests/`; build them with
   - `test_tmpfs` passed default `1777` sticky-root permission checks as a
     non-root user, custom `mode=`/`uid=`/`gid=`, `size=`/`nr_blocks=`/
     `nr_inodes=`, `size=0` unlimited, percentage sizes, `noswap`,
-    `show_options` reporting, and remount size/inode updates including
-    rejection below current usage.
+    `show_options` reporting, remount size/inode updates including rejection
+    below current usage, and a real `/tmp` mount exercised as a non-root user
+    with `mkstemp`/rename/unlink.
   - xattr, fallocate, mmap, truncate, splice in both directions, sendfile,
     `copy_file_range`, `SEEK_DATA`/`SEEK_HOLE`, `O_TMPFILE`, ACL
     set/get/list/remove, ACL permission enforcement, chmod mask updates,
