@@ -152,6 +152,43 @@ int main(void)
 	check(umount("/mnt5") == 0, "unmount /mnt5");
 	check(rmdir("/mnt5") == 0, "remove /mnt5");
 
+	check(mkdir("/mnt6", 0755) == 0, "create /mnt6");
+	check(mount_sagefs("/mnt6", "size=1M,nr_inodes=32") == 0,
+	      "mount remount test filesystem");
+	check(statfs("/mnt6", &sfs) == 0, "statfs before remount");
+	check(sfs.f_blocks == 256 && sfs.f_files == 32,
+	      "initial remount limits");
+	check(mount(NULL, "/mnt6", NULL, MS_REMOUNT, "size=2M,nr_inodes=64") == 0,
+	      "remount size and inode limits");
+	check(statfs("/mnt6", &sfs) == 0, "statfs after remount");
+	check(sfs.f_blocks == 512 && sfs.f_files == 64,
+	      "remounted limits applied");
+	fd = open("/mnt6/file", O_CREAT | O_EXCL | O_WRONLY, 0600);
+	check(fd >= 0, "create file for remount limit test");
+	if (fd >= 0) {
+		char buf[4096];
+		int i;
+		int ok = 1;
+
+		memset(buf, 'x', sizeof(buf));
+		for (i = 0; i < 128; i++)
+			if (write(fd, buf, sizeof(buf)) != sizeof(buf))
+				ok = 0;
+		check(ok, "write 512K for remount limit test");
+		close(fd);
+	}
+	errno = 0;
+	check(mount(NULL, "/mnt6", NULL, MS_REMOUNT, "size=256K") != 0 &&
+	      errno == EINVAL, "reject remount below current usage");
+	check(statfs("/mnt6", &sfs) == 0 && sfs.f_blocks == 512,
+	      "failed remount leaves limits unchanged");
+	errno = 0;
+	check(mount(NULL, "/mnt6", NULL, MS_REMOUNT, "noswap") != 0 &&
+	      errno == EINVAL, "reject enabling noswap on remount");
+	check(unlink("/mnt6/file") == 0, "unlink remount test file");
+	check(umount("/mnt6") == 0, "unmount /mnt6");
+	check(rmdir("/mnt6") == 0, "remove /mnt6");
+
 	check(unlink("/mnt/root-owned") == 0, "unlink root-owned file");
 	check(rmdir("/mnt/rootdir") == 0, "remove root-owned directory");
 	check(rmdir("/mnt2") == 0, "remove /mnt2");

@@ -24,6 +24,7 @@
 #include <linux/cred.h>
 #include <linux/uidgid.h>
 #include <linux/math64.h>
+#include <linux/spinlock.h>
 #include <linux/highmem.h>
 #include <linux/seq_file.h>
 #include <linux/xattr.h>
@@ -56,6 +57,13 @@ struct sagefs_inode_info {
 #endif
 };
 
+#define SAGEFS_SEEN_BLOCKS	BIT(0)
+#define SAGEFS_SEEN_INODES	BIT(1)
+#define SAGEFS_SEEN_MODE	BIT(2)
+#define SAGEFS_SEEN_UID		BIT(3)
+#define SAGEFS_SEEN_GID		BIT(4)
+#define SAGEFS_SEEN_NOSWAP	BIT(5)
+
 struct sagefs_sb_info {
 	unsigned long max_blocks;
 	unsigned long max_inodes;
@@ -63,6 +71,7 @@ struct sagefs_sb_info {
 	kuid_t root_uid;
 	kgid_t root_gid;
 	bool noswap;
+	unsigned int seen;
 	atomic_long_t used_blocks;
 	atomic_long_t used_inodes;
 	struct vfsmount *backing_mnt;
@@ -1220,8 +1229,8 @@ static int sagefs_init_backing(struct sagefs_sb_info *sbi)
 	}
 
 	snprintf(opts, sizeof(opts),
-		 "size=%llu,nr_inodes=%lu,huge=never,mode=0755%s",
-		 (unsigned long long)size, sbi->max_inodes,
+		 "size=%llu,huge=never,mode=0755%s",
+		 (unsigned long long)size,
 		 sbi->noswap ? ",noswap" : "");
 	mnt = vfs_kern_mount(type, 0, "sagefs", opts);
 	if (type->owner)
@@ -1322,6 +1331,7 @@ static int sagefs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		sbi->max_blocks = (unsigned long)min_t(u64,
 						      value >> PAGE_SHIFT,
 						      (u64)(MAX_LFS_FILESIZE >> PAGE_SHIFT));
+		sbi->seen |= SAGEFS_SEEN_BLOCKS;
 		return 0;
 	case Opt_nr_blocks:
 		value = memparse(param->string, &end);
@@ -1329,32 +1339,86 @@ static int sagefs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 			return -EINVAL;
 		sbi->max_blocks = (unsigned long)min_t(u64, value,
 						      (u64)(MAX_LFS_FILESIZE >> PAGE_SHIFT));
+		sbi->seen |= SAGEFS_SEEN_BLOCKS;
 		return 0;
 	case Opt_nr_inodes:
 		value = memparse(param->string, &end);
 		if (*end)
 			return -EINVAL;
 		sbi->max_inodes = (unsigned long)min_t(u64, value, ULONG_MAX);
+		sbi->seen |= SAGEFS_SEEN_INODES;
 		return 0;
 	case Opt_mode:
 		sbi->root_mode = result.uint_32 & 07777;
+		sbi->seen |= SAGEFS_SEEN_MODE;
 		return 0;
 	case Opt_uid:
 		if (!kuid_has_mapping(fc->user_ns, result.uid))
 			return -EINVAL;
 		sbi->root_uid = result.uid;
+		sbi->seen |= SAGEFS_SEEN_UID;
 		return 0;
 	case Opt_gid:
 		if (!kgid_has_mapping(fc->user_ns, result.gid))
 			return -EINVAL;
 		sbi->root_gid = result.gid;
+		sbi->seen |= SAGEFS_SEEN_GID;
 		return 0;
 	case Opt_noswap:
 		sbi->noswap = true;
+		sbi->seen |= SAGEFS_SEEN_NOSWAP;
 		return 0;
 	default:
 		return -EINVAL;
 	}
+}
+
+static int sagefs_reconfigure(struct fs_context *fc)
+{
+	struct sagefs_sb_info *new = fc->s_fs_info;
+	struct sagefs_sb_info *sbi = fc->root->d_sb->s_fs_info;
+	struct shmem_sb_info *backing_sbi = NULL;
+	unsigned long used_blocks = 0;
+	unsigned long used_inodes;
+
+	if (sbi->backing_mnt)
+		backing_sbi = sbi->backing_mnt->mnt_sb->s_fs_info;
+
+	if ((new->seen & SAGEFS_SEEN_BLOCKS) && new->max_blocks) {
+		if (!sbi->max_blocks)
+			return invalfc(fc, "cannot retroactively limit size");
+		used_blocks = backing_sbi ?
+			(unsigned long)percpu_counter_sum_positive(
+				&backing_sbi->used_blocks) :
+			(unsigned long)atomic_long_read(&sbi->used_blocks);
+		if (used_blocks > new->max_blocks)
+			return invalfc(fc, "size is smaller than current usage");
+	}
+
+	used_inodes = (unsigned long)atomic_long_read(&sbi->used_inodes);
+	if ((new->seen & SAGEFS_SEEN_INODES) && new->max_inodes) {
+		if (!sbi->max_inodes)
+			return invalfc(fc, "cannot retroactively limit inodes");
+		if (used_inodes > new->max_inodes)
+			return invalfc(fc, "inode limit is smaller than current usage");
+	}
+
+	if ((new->seen & SAGEFS_SEEN_NOSWAP) && new->noswap && !sbi->noswap)
+		return invalfc(fc, "cannot enable noswap on remount");
+
+	if ((new->seen & SAGEFS_SEEN_BLOCKS) && new->max_blocks) {
+		if (backing_sbi) {
+			raw_spin_lock(&backing_sbi->stat_lock);
+			backing_sbi->max_blocks = new->max_blocks;
+			raw_spin_unlock(&backing_sbi->stat_lock);
+		}
+		sbi->max_blocks = new->max_blocks;
+	}
+
+	if ((new->seen & SAGEFS_SEEN_INODES) && new->max_inodes)
+		sbi->max_inodes = new->max_inodes;
+
+	return 0;
 }
 
 static void sagefs_free_fc(struct fs_context *fc)
@@ -1367,6 +1431,7 @@ static const struct fs_context_operations sagefs_context_ops = {
 	.free		= sagefs_free_fc,
 	.parse_param	= sagefs_parse_param,
 	.get_tree	= sagefs_get_tree,
+	.reconfigure	= sagefs_reconfigure,
 };
 
 static int sagefs_get_tree(struct fs_context *fc)

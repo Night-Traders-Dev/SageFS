@@ -67,7 +67,9 @@ Kernel VFS regression tests live in `tests/`; build them with
   for unlimited; `nr_blocks=` is in pages; `nr_inodes=` defaults to half of
   RAM and `0` means unlimited; `mode=` defaults to `1777` (sticky), and
   `uid=`/`gid=` set the root owner. `noswap` is forwarded to the private
-  tmpfs backing. `statfs`/`df` and `show_options` report the configured values.
+  tmpfs backing. `size=` and `nr_inodes=` can be changed with
+  `mount -o remount`; `noswap` can only be enabled at mount time.
+  `statfs`/`df` and `show_options` report the configured values.
 - Extended attributes support the `user.*`, `trusted.*`, and `security.*`
   namespaces. POSIX access and default ACLs are supported in memory, including
   permission checks, `getfacl`/`setfacl`, ACL inheritance, `listxattr`, and
@@ -83,8 +85,9 @@ Kernel VFS regression tests live in `tests/`; build them with
     file after the root inode.
   - `test_tmpfs` passed default `1777` sticky-root permission checks as a
     non-root user, custom `mode=`/`uid=`/`gid=`, `size=`/`nr_blocks=`/
-    `nr_inodes=`, `size=0` unlimited, percentage sizes, `noswap`, and
-    `show_options` reporting.
+    `nr_inodes=`, `size=0` unlimited, percentage sizes, `noswap`,
+    `show_options` reporting, and remount size/inode updates including
+    rejection below current usage.
   - xattr, fallocate, mmap, truncate, splice in both directions, sendfile,
     `copy_file_range`, `SEEK_DATA`/`SEEK_HOLE`, `O_TMPFILE`, ACL
     set/get/list/remove, ACL permission enforcement, chmod mask updates,
@@ -92,10 +95,11 @@ Kernel VFS regression tests live in `tests/`; build them with
   - VFS stress passed with concurrent writes, reads, truncate, fallocate,
     xattr/ACL updates, stat/lseek, link/unlink, and mkdir/rmdir, plus
     mmap-beyond-EOF SIGBUS and partial-page truncate checks.
-- The nodev driver now supports tmpfs-style `/tmp` mount options and sticky
-  directory semantics. It is still not a production `/tmp` replacement: ACLs
-  are in-memory only, mount-time size limits cannot be resized in place, and
-  block-device support (`get_tree_bdev`), on-disk superblock/inode parsing, and
-  on-disk fsck are not implemented. The in-memory driver is useful for VFS
-  testing and isolated tmpfs experiments; the on-disk SageFS implementation
-  remains the authoritative filesystem format.
+- The nodev driver now supports tmpfs-style `/tmp` mount options, sticky
+  directory semantics, and remount updates for size/inode limits. It is still
+  not a production `/tmp` replacement: ACLs are in-memory only, remount cannot
+  change root mode/ownership, and block-device support (`get_tree_bdev`),
+  on-disk superblock/inode parsing, and on-disk fsck are not implemented. The
+  in-memory driver is useful for VFS testing and isolated tmpfs experiments;
+  the on-disk SageFS implementation remains the authoritative filesystem
+  format.

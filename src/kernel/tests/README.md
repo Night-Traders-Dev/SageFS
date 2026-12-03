@@ -20,7 +20,8 @@ seconds and uses pthreads.
   enforcement, chmod mask updates, and default-ACL inheritance.
 - `test_tmpfs`: default 1777 sticky root, sticky-bit deletion rules,
   `mode=`/`uid=`/`gid=`, `size=` (including percentages and `0`),
-  `nr_blocks=`/`nr_inodes=`, `noswap`, and `show_options` reporting.
+  `nr_blocks=`/`nr_inodes=`, `noswap`, `show_options` reporting, and remount
+  size/inode updates with usage checks.
 - `test_vfs`: splice in both directions, sendfile, `copy_file_range`,
   `SEEK_DATA`/`SEEK_HOLE`, mmap beyond EOF, partial-page truncate, file and
   directory rename, hardlinks, symlinks, and `rmdir` behavior.
