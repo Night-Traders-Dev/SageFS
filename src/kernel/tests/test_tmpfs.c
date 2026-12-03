@@ -7,6 +7,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -247,6 +248,45 @@ int main(void)
 	check(unlink("/mnt9/sym2") == 0, "unlink second symlink");
 	check(umount("/mnt9") == 0, "unmount /mnt9");
 	check(rmdir("/mnt9") == 0, "remove /mnt9");
+
+	check(mkdir("/mnt10", 0755) == 0, "create /mnt10");
+	check(mount("none", "/mnt10", "sagefs",
+		    MS_NOSUID | MS_NODEV | MS_NOEXEC,
+		    "size=1M,nr_inodes=16,mode=1777") == 0,
+	      "mount with hardened flags");
+	check(mounts_contain("/mnt10", "nosuid") &&
+	      mounts_contain("/mnt10", "nodev") &&
+	      mounts_contain("/mnt10", "noexec"),
+	      "hardened flags are active");
+	fd = open("/mnt10/script", O_CREAT | O_EXCL | O_WRONLY, 0755);
+	check(fd >= 0, "create noexec script");
+	if (fd >= 0) {
+		check(write(fd, "#!/bin/sh\nexit 0\n", 18) == 18,
+		      "write noexec script");
+		close(fd);
+	}
+	pid = fork();
+	check(pid >= 0, "fork noexec test");
+	if (pid == 0) {
+		execl("/mnt10/script", "script", NULL);
+		_exit(errno == EACCES ? 0 : 1);
+	}
+	if (pid > 0) {
+		check(waitpid(pid, &status, 0) == pid, "wait noexec test");
+		check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		      "noexec prevents execution");
+	}
+	check(mknod("/mnt10/null", S_IFCHR | 0666, makedev(1, 3)) == 0,
+	      "create device node");
+	errno = 0;
+	fd = open("/mnt10/null", O_RDWR);
+	check(fd < 0 && errno == EACCES, "nodev prevents device access");
+	if (fd >= 0)
+		close(fd);
+	check(unlink("/mnt10/null") == 0, "unlink device node");
+	check(unlink("/mnt10/script") == 0, "unlink noexec script");
+	check(umount("/mnt10") == 0, "unmount /mnt10");
+	check(rmdir("/mnt10") == 0, "remove /mnt10");
 
 	check(mount_sagefs("/tmp", "size=32M,nr_inodes=1024,mode=1777") == 0,
 	      "mount at /tmp");

@@ -23,7 +23,8 @@ Run at least one 60-second soak before release.
   `mode=`/`uid=`/`gid=`, `size=` (including percentages and `0`),
   `nr_blocks=`/`nr_inodes=`, `noswap`, `show_options` reporting, remount
   size/inode updates with usage checks, symlink page accounting against the
-  size limit, and a non-root `/tmp` workload.
+  size limit, hardened `nosuid,nodev,noexec` mount flags, and a non-root `/tmp`
+  workload.
 - `test_vfs`: splice in both directions, sendfile, `copy_file_range`,
   `SEEK_DATA`/`SEEK_HOLE`, mmap beyond EOF, partial-page truncate, file and
   directory rename, hardlinks, symlinks, and `rmdir` behavior.
