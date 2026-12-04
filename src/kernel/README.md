@@ -109,6 +109,9 @@ Kernel VFS regression tests live in `tests/`; build them with
   - A 60-second stress soak passed after explicitly initializing the per-inode
     backing pointer; the first 60-second run exposed a stale-pointer GPF in
     `fput()` during unlink.
+  - A disposable systemd VM booted with the module and unit installed and
+    mounted SageFS at `/tmp`; after disabling the module and rebooting, the same
+    unit fell back to tmpfs and the VM booted normally.
 - An optional systemd early-boot example with a tmpfs fallback lives in
   [`contrib/systemd/`](../../contrib/systemd/README.md).
 - The nodev driver now supports tmpfs-style `/tmp` mount options, sticky

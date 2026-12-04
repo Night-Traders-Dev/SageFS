@@ -47,6 +47,30 @@ If SageFS cannot load or mount, the script logs a warning and mounts tmpfs with
 the same limits. The fallback keeps the host bootable but means `/tmp` is no
 longer running SageFS.
 
+## Real systemd boot/fallback test
+
+`test-systemd-vm.sh` boots a disposable Ubuntu cloud image under the host
+kernel in QEMU/KVM, installs the module and unit, and verifies both paths across
+real systemd reboots:
+
+1. Reboot with the module available and require `/tmp` to be `sagefs`.
+2. Reboot with the module disabled and require `/tmp` to be `tmpfs`, the unit
+to succeed, and the fallback warning to appear in the journal.
+
+The script downloads/caches a cloud image under `~/.cache/sagefs-test`, builds a
+host-kernel dracut initramfs, and feeds cloud-init a NoCloud seed over a local
+HTTP server. It does not touch the host's `/tmp` or installed modules.
+
+```bash
+# Requires qemu-system-x86_64, qemu-img, dracut, python3, ssh, and /dev/kvm.
+contrib/systemd/test-systemd-vm.sh
+```
+
+Set `SAGEFS_VM_CACHE` to change the cache directory. This test passed on the
+host-kernel configuration used by SageFS; a retry of the first cloud-image boot
+is built into the harness because that image occasionally crashes in early
+systemd under the host-kernel/initramfs combination.
+
 ## Remove
 
 ```bash
