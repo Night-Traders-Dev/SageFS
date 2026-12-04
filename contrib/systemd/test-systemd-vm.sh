@@ -64,7 +64,7 @@ start_vm() {
 		tries=$((tries + 1))
 		qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 \
 			-kernel "$kernel" -initrd "$initrd" \
-			-append "root=/dev/vda1 ro console=ttyS0 panic=-1 ds=nocloud-net;s=http://10.0.2.2:$http_port/" \
+			-append "root=/dev/vda1 ro console=ttyS0 panic=-1 ds=nocloud;s=http://10.0.2.2:$http_port/" \
 			-drive "file=$disk,format=qcow2,if=virtio" \
 			-netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:22" \
 			-device virtio-net-pci,netdev=n0 \
