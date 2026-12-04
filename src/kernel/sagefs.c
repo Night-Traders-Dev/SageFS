@@ -1646,8 +1646,11 @@ static int __init sagefs_init(void)
 
 static void __exit sagefs_exit(void)
 {
-	if (unregister_filesystem(&sagefs_fs_type))
-		return;
+	int ret;
+
+	ret = unregister_filesystem(&sagefs_fs_type);
+	if (ret)
+		pr_err("sagefs: failed to unregister filesystem: %d\n", ret);
 	rcu_barrier();
 	if (sagefs_inode_cachep)
 		kmem_cache_destroy(sagefs_inode_cachep);
