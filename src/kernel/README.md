@@ -76,7 +76,9 @@ Kernel VFS regression tests live in `tests/`; build them with
   `mount -o remount`; `noswap` can only be enabled at mount time.
   `statfs`/`df` and `show_options` report the configured values.
 - Extended attributes support the `user.*`, `trusted.*`, and `security.*`
-  namespaces. POSIX access and default ACLs are supported in memory, including
+  namespaces. In-memory xattr storage is charged against `size=`, including
+  replacement deltas and unlink/eviction cleanup. POSIX access and default
+  ACLs are supported in memory, including
   permission checks, `getfacl`/`setfacl`, ACL inheritance, `listxattr`, and
   chmod mask updates.
 - `fallocate` supports allocation, `PUNCH_HOLE`, `ZERO_RANGE`, and

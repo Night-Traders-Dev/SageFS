@@ -44,6 +44,7 @@ struct sagefs_xattr {
 	char *name;
 	void *value;
 	size_t size;
+	unsigned long blocks;
 };
 
 struct sagefs_inode_info {
@@ -78,6 +79,10 @@ struct sagefs_sb_info {
 };
 
 static void sagefs_free_xattrs(struct sagefs_inode_info *ei);
+static int sagefs_charge_blocks(struct super_block *sb, unsigned long nr);
+static void sagefs_update_backing_limit(struct sagefs_sb_info *sbi);
+static void sagefs_uncharge_blocks(struct sagefs_sb_info *sbi,
+				   unsigned long nr);
 
 static void sagefs_free_acls(struct sagefs_inode_info *ei)
 {
@@ -269,11 +274,17 @@ static struct sagefs_xattr *sagefs_find_xattr(struct sagefs_inode_info *ei,
 	return NULL;
 }
 
-static void sagefs_free_xattr(struct sagefs_xattr *xattr)
+static void sagefs_free_xattr(struct sagefs_inode_info *ei,
+			      struct sagefs_xattr *xattr)
 {
+	struct super_block *sb = ei->vfs_inode.i_sb;
+	unsigned long blocks = xattr->blocks;
+
 	kfree(xattr->name);
 	kvfree(xattr->value);
 	kfree(xattr);
+	if (sb && sb->s_fs_info)
+		sagefs_uncharge_blocks(sb->s_fs_info, blocks);
 }
 
 static void sagefs_free_xattrs(struct sagefs_inode_info *ei)
@@ -282,7 +293,7 @@ static void sagefs_free_xattrs(struct sagefs_inode_info *ei)
 
 	list_for_each_entry_safe(xattr, next, &ei->xattrs, list) {
 		list_del(&xattr->list);
-		sagefs_free_xattr(xattr);
+		sagefs_free_xattr(ei, xattr);
 	}
 }
 
@@ -320,6 +331,9 @@ static int sagefs_xattr_set(const struct xattr_handler *handler,
 	struct sagefs_inode_info *ei = SAGEFS_I(inode);
 	struct sagefs_xattr *xattr;
 	const char *full_name = xattr_full_name(handler, name);
+	unsigned long blocks = DIV_ROUND_UP(size + strlen(full_name) + 1 +
+					    sizeof(struct sagefs_xattr),
+					    PAGE_SIZE);
 	void *copy = NULL;
 	int ret = 0;
 
@@ -340,17 +354,28 @@ static int sagefs_xattr_set(const struct xattr_handler *handler,
 			ret = -ENODATA;
 		} else {
 			list_del(&xattr->list);
-			sagefs_free_xattr(xattr);
+			sagefs_free_xattr(ei, xattr);
 		}
 	} else if (xattr && (flags & XATTR_CREATE)) {
 		ret = -EEXIST;
 	} else if (!xattr && (flags & XATTR_REPLACE)) {
 		ret = -ENODATA;
 	} else if (xattr) {
-		kvfree(xattr->value);
-		xattr->value = copy;
-		xattr->size = size;
-		copy = NULL;
+		unsigned long old_blocks = xattr->blocks;
+
+		if (blocks > old_blocks &&
+		    sagefs_charge_blocks(inode->i_sb, blocks - old_blocks)) {
+			ret = -ENOSPC;
+		} else {
+			kvfree(xattr->value);
+			xattr->value = copy;
+			xattr->size = size;
+			xattr->blocks = blocks;
+			copy = NULL;
+			if (blocks < old_blocks)
+				sagefs_uncharge_blocks(inode->i_sb->s_fs_info,
+						       old_blocks - blocks);
+		}
 	} else {
 		xattr = kzalloc(sizeof(*xattr), GFP_KERNEL);
 		if (!xattr) {
@@ -360,9 +385,14 @@ static int sagefs_xattr_set(const struct xattr_handler *handler,
 			if (!xattr->name) {
 				kfree(xattr);
 				ret = -ENOMEM;
+			} else if (sagefs_charge_blocks(inode->i_sb, blocks)) {
+				kfree(xattr->name);
+				kfree(xattr);
+				ret = -ENOSPC;
 			} else {
 				xattr->value = copy;
 				xattr->size = size;
+				xattr->blocks = blocks;
 				list_add(&xattr->list, &ei->xattrs);
 				copy = NULL;
 			}
@@ -478,6 +508,16 @@ static void sagefs_update_backing_limit(struct sagefs_sb_info *sbi)
 	raw_spin_lock(&backing_sbi->stat_lock);
 	backing_sbi->max_blocks = limit;
 	raw_spin_unlock(&backing_sbi->stat_lock);
+}
+
+static void sagefs_uncharge_blocks(struct sagefs_sb_info *sbi,
+				   unsigned long nr)
+{
+	if (!sbi || !nr)
+		return;
+
+	atomic_long_sub(nr, &sbi->used_blocks);
+	sagefs_update_backing_limit(sbi);
 }
 
 static int sagefs_charge_blocks(struct super_block *sb, unsigned long nr)
@@ -1369,9 +1409,14 @@ static int sagefs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 	case Opt_size:
 		value = memparse(param->string, &end);
 		if (*end == '%') {
-			value <<= PAGE_SHIFT;
-			value *= totalram_pages();
-			do_div(value, 100);
+			u64 pages = totalram_pages();
+			u64 bytes;
+
+			if (check_mul_overflow(value, pages, &bytes) ||
+			    check_mul_overflow(bytes, (u64)PAGE_SIZE, &bytes))
+				return -EINVAL;
+			do_div(bytes, 100);
+			value = bytes;
 			end++;
 		}
 		if (*end)
@@ -1551,7 +1596,8 @@ static int __init sagefs_init(void)
 
 static void __exit sagefs_exit(void)
 {
-	unregister_filesystem(&sagefs_fs_type);
+	if (unregister_filesystem(&sagefs_fs_type))
+		return;
 	rcu_barrier();
 	if (sagefs_inode_cachep)
 		kmem_cache_destroy(sagefs_inode_cachep);

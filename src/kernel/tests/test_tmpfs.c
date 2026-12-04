@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/sysmacros.h>
+#include <sys/xattr.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -321,6 +322,82 @@ int main(void)
 	      "symlink block freed from combined limit");
 	check(umount("/mnt11") == 0, "unmount /mnt11");
 	check(rmdir("/mnt11") == 0, "remove /mnt11");
+
+	check(mkdir("/mnt12", 0755) == 0, "create /mnt12");
+	check(mkdir("/mnt13", 0755) == 0, "create /mnt13");
+	errno = 0;
+	check(mount_sagefs("/mnt13", "size=18446744073709551615%") != 0 &&
+	      errno == EINVAL, "reject overflowing percentage size");
+	check(rmdir("/mnt13") == 0, "remove /mnt13");
+	check(mount_sagefs("/mnt12", "size=16384,nr_inodes=8") == 0,
+	      "mount xattr accounting filesystem");
+	fd = open("/mnt12/file", O_CREAT | O_EXCL | O_WRONLY, 0600);
+	check(fd >= 0, "create xattr accounting file");
+	if (fd >= 0)
+		close(fd);
+	{
+		char big[4096];
+
+		memset(big, 'x', sizeof(big));
+		check(setxattr("/mnt12/file", "user.big1", big, sizeof(big), 0) == 0,
+		      "set first large xattr");
+		check(statfs("/mnt12", &sfs) == 0 && sfs.f_bfree == 2,
+		      "first xattr charged against size");
+		check(setxattr("/mnt12/file", "user.big2", big, sizeof(big), 0) == 0,
+		      "set second large xattr");
+		check(statfs("/mnt12", &sfs) == 0 && sfs.f_bfree == 0,
+		      "second xattr charged against size");
+		errno = 0;
+		check(setxattr("/mnt12/file", "user.big3", "x", 1, 0) != 0 &&
+		      errno == ENOSPC, "xattr size limit rejects extra xattr");
+		check(removexattr("/mnt12/file", "user.big1") == 0,
+		      "remove first large xattr");
+		check(statfs("/mnt12", &sfs) == 0 && sfs.f_bfree == 2,
+		      "first xattr freed");
+		check(setxattr("/mnt12/file", "user.big3", "x", 1, 0) == 0,
+		      "set xattr after space is freed");
+		check(removexattr("/mnt12/file", "user.big2") == 0,
+		      "remove second large xattr");
+		check(removexattr("/mnt12/file", "user.big3") == 0,
+		      "remove small xattr");
+		check(statfs("/mnt12", &sfs) == 0 && sfs.f_bfree == 4,
+		      "all xattr space freed");
+		check(setxattr("/mnt12/file", "user.big1", big, sizeof(big), 0) == 0,
+		      "set xattr before replacement");
+		check(statfs("/mnt12", &sfs) == 0 && sfs.f_bfree == 2,
+		      "replacement path starts charged");
+		check(setxattr("/mnt12/file", "user.big1", "x", 1, 0) == 0,
+		      "replace large xattr with small value");
+		check(statfs("/mnt12", &sfs) == 0 && sfs.f_bfree == 3,
+		      "shrinking replacement frees blocks");
+		check(setxattr("/mnt12/file", "user.big1", big, sizeof(big), 0) == 0,
+		      "grow xattr again");
+		check(statfs("/mnt12", &sfs) == 0 && sfs.f_bfree == 2,
+		      "growing replacement charges blocks");
+		check(removexattr("/mnt12/file", "user.big1") == 0,
+		      "remove replacement xattr");
+		check(statfs("/mnt12", &sfs) == 0 && sfs.f_bfree == 4,
+		      "replacement xattr freed");
+	}
+	check(unlink("/mnt12/file") == 0, "unlink xattr accounting file");
+	fd = open("/mnt12/file2", O_CREAT | O_EXCL | O_WRONLY, 0600);
+	check(fd >= 0, "create second xattr file");
+	if (fd >= 0)
+		close(fd);
+	{
+		char big[4096];
+
+		memset(big, 'x', sizeof(big));
+		check(setxattr("/mnt12/file2", "user.big4", big, sizeof(big), 0) == 0,
+		      "set xattr on second file");
+		check(statfs("/mnt12", &sfs) == 0 && sfs.f_bfree == 2,
+		      "second file xattr charged");
+	}
+	check(unlink("/mnt12/file2") == 0, "unlink second xattr file");
+	check(statfs("/mnt12", &sfs) == 0 && sfs.f_bfree == 4,
+	      "unlink frees xattr blocks");
+	check(umount("/mnt12") == 0, "unmount /mnt12");
+	check(rmdir("/mnt12") == 0, "remove /mnt12");
 
 	check(mount_sagefs("/tmp", "size=32M,nr_inodes=1024,mode=1777") == 0,
 	      "mount at /tmp");
