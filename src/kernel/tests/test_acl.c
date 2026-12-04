@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
@@ -120,6 +121,15 @@ static int access_sz(const char *path, const char *name)
 	return getxattr(path, name, buf, sizeof(buf));
 }
 
+static unsigned long free_blocks(void)
+{
+	struct statfs sfs;
+
+	if (statfs("/mnt", &sfs) != 0)
+		return 0;
+	return sfs.f_bfree;
+}
+
 int main(void)
 {
 	const struct acl_entry access_acl[] = {
@@ -137,6 +147,7 @@ int main(void)
 		{ ACL_OTHER, 0, ACL_UNDEFINED_ID },
 	};
 	struct stat st;
+	unsigned long base;
 	int fd;
 	int ret;
 
@@ -147,10 +158,12 @@ int main(void)
 		check(write(fd, "x", 1) == 1, "write file");
 		close(fd);
 	}
+	base = free_blocks();
 
 	check(child_can("/mnt/f", 0) == 1, "child denied before ACL");
 	check(write_acl("/mnt/f", ACL_ACCESS, access_acl, 5) == 0,
 	      "set access ACL");
+	check(free_blocks() == base - 1, "access ACL is charged");
 	check(stat("/mnt/f", &st) == 0 && (st.st_mode & 0777) == 0640,
 	      "access ACL updates mode");
 	check(access_sz("/mnt/f", ACL_ACCESS) > 0, "get access ACL");
@@ -166,10 +179,12 @@ int main(void)
 	check(removexattr("/mnt/f", ACL_ACCESS) == 0, "remove access ACL");
 	check(access_sz("/mnt/f", ACL_ACCESS) < 0 && errno == ENODATA,
 	      "access ACL removed");
+	check(free_blocks() == base, "access ACL block is freed");
 
 	mkdir("/mnt/d", 0755);
 	check(write_acl("/mnt/d", ACL_DEFAULT, default_acl, 5) == 0,
 	      "set default ACL");
+	check(free_blocks() == base - 1, "default ACL is charged");
 	check(list_has("/mnt/d", ACL_DEFAULT), "listxattr has default ACL");
 	unlink("/mnt/d/new");
 	fd = open("/mnt/d/new", O_CREAT | O_RDWR, 0666);
@@ -178,6 +193,7 @@ int main(void)
 		close(fd);
 	check(access_sz("/mnt/d/new", ACL_ACCESS) > 0,
 	      "default ACL inherited as access ACL");
+	check(free_blocks() == base - 2, "inherited access ACL is charged");
 	check(acl_has_user("/mnt/d/new", ACL_ACCESS, 1000),
 	      "inherited ACL has uid 1000");
 	check(child_can("/mnt/d/new", 0) == 0,
@@ -189,6 +205,8 @@ int main(void)
 	      "default ACL inherited by subdirectory");
 	check(access_sz("/mnt/d/sub", ACL_ACCESS) > 0,
 	      "subdirectory inherited access ACL");
+	check(free_blocks() == base - 4,
+	      "subdirectory inherited ACLs are charged");
 	check(child_can("/mnt/d/sub", 0) == 0,
 	      "child allowed read on subdirectory");
 
@@ -196,7 +214,7 @@ int main(void)
 	unlink("/mnt/f");
 	rmdir("/mnt/d/sub");
 	rmdir("/mnt/d");
-	removexattr("/mnt/f", ACL_ACCESS);
+	check(free_blocks() == base + 1, "ACL blocks are freed on cleanup");
 
 	printf("=== ACL RESULT: %s (%d failures) ===\n",
 	       failures ? "FAIL" : "PASS", failures);

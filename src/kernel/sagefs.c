@@ -84,13 +84,31 @@ static void sagefs_update_backing_limit(struct sagefs_sb_info *sbi);
 static void sagefs_uncharge_blocks(struct sagefs_sb_info *sbi,
 				   unsigned long nr);
 
+#ifdef CONFIG_FS_POSIX_ACL
+static unsigned long sagefs_acl_blocks(struct posix_acl *acl)
+{
+	if (!acl)
+		return 0;
+
+	return DIV_ROUND_UP(struct_size(acl, a_entries, acl->a_count),
+			    PAGE_SIZE);
+}
+#endif
+
 static void sagefs_free_acls(struct sagefs_inode_info *ei)
 {
 #ifdef CONFIG_FS_POSIX_ACL
+	struct super_block *sb = ei->vfs_inode.i_sb;
+	unsigned long blocks;
+
+	blocks = sagefs_acl_blocks(ei->acl_access) +
+		 sagefs_acl_blocks(ei->acl_default);
 	posix_acl_release(ei->acl_access);
 	posix_acl_release(ei->acl_default);
 	ei->acl_access = NULL;
 	ei->acl_default = NULL;
+	if (sb && sb->s_fs_info)
+		sagefs_uncharge_blocks(sb->s_fs_info, blocks);
 #else
 	(void)ei;
 #endif
@@ -177,21 +195,33 @@ static struct posix_acl *sagefs_get_inode_acl(struct inode *inode, int type,
 	return acl;
 }
 
-static void sagefs_store_acl(struct sagefs_inode_info *ei, struct inode *inode,
-			     int type, struct posix_acl *acl)
+static int sagefs_store_acl(struct sagefs_inode_info *ei, struct inode *inode,
+			    int type, struct posix_acl *acl)
 {
 	struct posix_acl **slot;
 	struct posix_acl *old;
+	unsigned long old_blocks, new_blocks;
 
 	slot = type == ACL_TYPE_ACCESS ? &ei->acl_access : &ei->acl_default;
+	new_blocks = sagefs_acl_blocks(acl);
 
 	mutex_lock(&ei->xattr_lock);
 	old = *slot;
+	old_blocks = sagefs_acl_blocks(old);
+	if (new_blocks > old_blocks &&
+	    sagefs_charge_blocks(inode->i_sb, new_blocks - old_blocks)) {
+		mutex_unlock(&ei->xattr_lock);
+		return -ENOSPC;
+	}
 	*slot = posix_acl_dup(acl);
 	mutex_unlock(&ei->xattr_lock);
 
+	if (new_blocks < old_blocks)
+		sagefs_uncharge_blocks(inode->i_sb->s_fs_info,
+				       old_blocks - new_blocks);
 	posix_acl_release(old);
 	set_cached_acl(inode, type, acl);
+	return 0;
 }
 
 static int sagefs_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
@@ -199,6 +229,7 @@ static int sagefs_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
 {
 	struct inode *inode = d_inode(dentry);
 	struct sagefs_inode_info *ei = SAGEFS_I(inode);
+	umode_t old_mode = inode->i_mode;
 	umode_t mode = inode->i_mode;
 	int error;
 
@@ -217,7 +248,12 @@ static int sagefs_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
 
 	if (type == ACL_TYPE_ACCESS && mode != inode->i_mode)
 		inode->i_mode = mode;
-	sagefs_store_acl(ei, inode, type, acl);
+	error = sagefs_store_acl(ei, inode, type, acl);
+	if (error) {
+		if (type == ACL_TYPE_ACCESS)
+			inode->i_mode = old_mode;
+		return error;
+	}
 	inode_set_ctime_current(inode);
 	if (IS_I_VERSION(inode))
 		inode_inc_iversion(inode);
@@ -896,6 +932,8 @@ static long sagefs_fallocate(struct file *file, int mode, loff_t offset,
 	pgoff_t index, last;
 	int ret = 0;
 
+	if (len <= 0 || offset < 0)
+		return -EINVAL;
 	if (check_add_overflow(offset, len, &end) ||
 	    end > inode->i_sb->s_maxbytes)
 		return -EFBIG;
@@ -1109,12 +1147,22 @@ static struct inode *sagefs_get_inode(struct super_block *sb,
 
 #ifdef CONFIG_FS_POSIX_ACL
 	if (acl) {
-		sagefs_store_acl(ei, inode, ACL_TYPE_ACCESS, acl);
+		err = sagefs_store_acl(ei, inode, ACL_TYPE_ACCESS, acl);
 		posix_acl_release(acl);
+		if (err) {
+			iput(inode);
+			*errp = err;
+			return NULL;
+		}
 	}
 	if (default_acl) {
-		sagefs_store_acl(ei, inode, ACL_TYPE_DEFAULT, default_acl);
+		err = sagefs_store_acl(ei, inode, ACL_TYPE_DEFAULT, default_acl);
 		posix_acl_release(default_acl);
+		if (err) {
+			iput(inode);
+			*errp = err;
+			return NULL;
+		}
 	}
 #endif
 
@@ -1422,7 +1470,8 @@ static int sagefs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		if (*end)
 			return -EINVAL;
 		sbi->max_blocks = (unsigned long)min_t(u64,
-						      DIV_ROUND_UP_ULL(value, PAGE_SIZE),
+						      value / PAGE_SIZE +
+						      (value % PAGE_SIZE != 0),
 						      (u64)(MAX_LFS_FILESIZE >> PAGE_SHIFT));
 		sbi->seen |= SAGEFS_SEEN_BLOCKS;
 		return 0;

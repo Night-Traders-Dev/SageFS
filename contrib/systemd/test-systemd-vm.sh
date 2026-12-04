@@ -8,6 +8,7 @@ repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cache=${SAGEFS_VM_CACHE:-"$HOME/.cache/sagefs-test"}
 image_url=${SAGEFS_VM_IMAGE_URL:-https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img}
 image="$cache/$(basename "$image_url")"
+base_raw="$cache/sagefs-systemd-base.raw"
 kver=$(uname -r)
 kernel="/boot/vmlinuz-$kver"
 initrd="$cache/initrd-$kver-sagefs.img"
@@ -99,6 +100,8 @@ reboot_vm() {
 
 command -v qemu-system-x86_64 >/dev/null || die "qemu-system-x86_64 is required"
 command -v qemu-img >/dev/null || die "qemu-img is required"
+command -v debugfs >/dev/null || die "debugfs is required"
+command -v sfdisk >/dev/null || die "sfdisk is required"
 command -v python3 >/dev/null || die "python3 is required"
 command -v ssh-keygen >/dev/null || die "ssh-keygen is required"
 command -v dracut >/dev/null || die "dracut is required"
@@ -120,6 +123,35 @@ if [ ! -f "$initrd" ] || [ "$kernel" -nt "$initrd" ]; then
 		--add-drivers 'virtio_blk virtio_pci virtio_net virtio_scsi ext4 isofs sr_mod' \
 		"$initrd" >/dev/null 2>&1 || true
 	[ -s "$initrd" ] || die "dracut did not create $initrd"
+fi
+
+if [ ! -s "$base_raw" ]; then
+	say "converting the cloud image to raw"
+	qemu-img convert -O raw "$image" "$base_raw.part"
+	mv "$base_raw.part" "$base_raw"
+fi
+
+if [ ! -f "$base_raw.fstab-fixed" ]; then
+	say "removing the cloud image's /boot/efi mount"
+	read -r start sectors <<<"$(sfdisk -d "$base_raw" |
+		sed -n 's/^[^:]*1 : start= *\([0-9]*\), size= *\([0-9]*\).*/\1 \2/p')"
+	[ -n "$start" ] && [ -n "$sectors" ] || die "cannot find root partition in $base_raw"
+	root_part="$cache/sagefs-systemd-root.part"
+	fstab="$cache/sagefs-systemd-fstab"
+	dd if="$base_raw" of="$root_part" bs=512 skip="$start" \
+		count="$sectors" status=none
+	debugfs -R "dump /etc/fstab $fstab" "$root_part" >/dev/null 2>&1 ||
+		die "cannot extract /etc/fstab from the cloud image"
+	sed -i '\#/boot/efi#d' "$fstab"
+	debugfs -w -R "rm /etc/fstab" "$root_part" >/dev/null 2>&1
+	debugfs -w -R "write $fstab /etc/fstab" "$root_part" >/dev/null 2>&1
+	debugfs -w -R "set_inode_field /etc/fstab mode 0100644" "$root_part" >/dev/null 2>&1
+	debugfs -w -R "set_inode_field /etc/fstab uid 0" "$root_part" >/dev/null 2>&1
+	debugfs -w -R "set_inode_field /etc/fstab gid 0" "$root_part" >/dev/null 2>&1
+	dd if="$root_part" of="$base_raw" bs=512 seek="$start" \
+		conv=notrunc status=none
+	rm -f "$root_part" "$fstab"
+	touch "$base_raw.fstab-fixed"
 fi
 
 if [ ! -f "$key" ]; then
@@ -147,7 +179,7 @@ rm -rf "$seed_dir"
 	http_pid=$!
 
 rm -f "$disk"
-qemu-img create -q -f qcow2 -F qcow2 -b "$image" "$disk" 20G
+qemu-img create -q -f qcow2 -F raw -b "$base_raw" "$disk" 20G
 
 say "building sagefs.ko for $kver"
 make -C "$repo_root/src/kernel" CC="${CC:-clang}" LD="${LD:-ld.lld}" \

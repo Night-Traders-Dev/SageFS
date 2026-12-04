@@ -80,10 +80,12 @@ Kernel VFS regression tests live in `tests/`; build them with
   replacement deltas and unlink/eviction cleanup. POSIX access and default
   ACLs are supported in memory, including
   permission checks, `getfacl`/`setfacl`, ACL inheritance, `listxattr`, and
-  chmod mask updates.
+  chmod mask updates. ACL storage is also charged against `size=` and freed
+  when replaced or evicted.
 - `fallocate` supports allocation, `PUNCH_HOLE`, `ZERO_RANGE`, and
-  `KEEP_SIZE`; `UNSHARE_RANGE` is a no-op. `COLLAPSE_RANGE`, `INSERT_RANGE`,
-  and `WRITE_ZEROES` are unsupported.
+  `KEEP_SIZE`; zero-length ranges are rejected with `-EINVAL`, and
+  `UNSHARE_RANGE` is a no-op. `COLLAPSE_RANGE`, `INSERT_RANGE`, and
+  `WRITE_ZEROES` are unsupported.
 - QEMU/KVM validation with a 256 MiB guest and 512 MiB swap:
   - A 160 MiB file survived memory pressure while `Shmem` dropped from about
     166 MiB to under 6 MiB; checksums were unchanged under pressure and after
@@ -95,13 +97,16 @@ Kernel VFS regression tests live in `tests/`; build them with
     `nr_inodes=`, `size=0` unlimited, percentage sizes, `noswap`,
     `show_options` reporting, remount size/inode updates including rejection
     below current usage, symlink page accounting against `size=`, combined
-    symlink/data limit enforcement, hardened `nosuid,nodev,noexec` enforcement,
+    symlink/data limit enforcement, xattr replacement/unlink accounting, a
+    maximum decimal `size=` that does not wrap to unlimited, hardened
+    `nosuid,nodev,noexec` enforcement,
     and a real `/tmp` mount exercised as a non-root user with
     `mkstemp`/rename/unlink.
   - xattr, fallocate, mmap, truncate, splice in both directions, sendfile,
     `copy_file_range`, `SEEK_DATA`/`SEEK_HOLE`, `O_TMPFILE`, ACL
-    set/get/list/remove, ACL permission enforcement, chmod mask updates,
-    default-ACL inheritance, and `rmmod` checks passed.
+    set/get/list/remove, ACL permission enforcement and block accounting,
+    chmod mask updates, default-ACL inheritance, zero-length fallocate
+    rejection, and `rmmod` checks passed.
   - VFS stress passed with concurrent writes, reads, truncate, fallocate,
     xattr/ACL updates, stat/lseek, link/unlink, mkdir/rmdir, file
     create/rename/unlink churn, and symlink churn, plus mmap-beyond-EOF SIGBUS
@@ -109,6 +114,9 @@ Kernel VFS regression tests live in `tests/`; build them with
   - A 60-second stress soak passed after explicitly initializing the per-inode
     backing pointer; the first 60-second run exposed a stale-pointer GPF in
     `fput()` during unlink.
+  - xfstests `fsstress` ran for 60 seconds with 4 processes against a 64 MiB
+    SageFS mount (filling it and forcing cleanup) and `fsx` completed 1000
+    operations; both passed, including concurrent metadata/data churn.
   - A disposable systemd VM booted with the module and unit installed and
     mounted SageFS at `/tmp`; after disabling the module and rebooting, the same
     unit fell back to tmpfs and the VM booted normally.
@@ -133,8 +141,8 @@ a host:
 - Test the systemd fallback in a disposable VM and confirm the host still
   boots if `sagefs.ko` is missing or the mount fails.
 - Run a long soak with memory pressure and swap, plus security/mount-option
-  testing. The current suite includes a 20-second stress run, not an
-  `xfstests`/`fsstress` qualification.
+  testing. The current suite includes a 20-second test_stress run, a 60-second
+  fsstress run, and fsx, but not a full `xfstests` qualification.
 - Treat all contents as volatile: this driver has no on-disk format, fsck, or
   crash recovery. Reboots and module unloads lose data.
 - Pin the module to the exact kernel build and monitor `dmesg` for `ENOSPC`,

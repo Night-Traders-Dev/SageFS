@@ -329,6 +329,14 @@ int main(void)
 	check(mount_sagefs("/mnt13", "size=18446744073709551615%") != 0 &&
 	      errno == EINVAL, "reject overflowing percentage size");
 	check(rmdir("/mnt13") == 0, "remove /mnt13");
+	check(mkdir("/mnt14", 0755) == 0, "create /mnt14");
+	check(mount_sagefs("/mnt14",
+			   "size=18446744073709551615,nr_inodes=8") == 0,
+	      "mount with maximum decimal size");
+	check(statfs("/mnt14", &sfs) == 0 && sfs.f_blocks > 0,
+	      "maximum decimal size does not wrap to unlimited");
+	check(umount("/mnt14") == 0, "unmount /mnt14");
+	check(rmdir("/mnt14") == 0, "remove /mnt14");
 	check(mount_sagefs("/mnt12", "size=16384,nr_inodes=8") == 0,
 	      "mount xattr accounting filesystem");
 	fd = open("/mnt12/file", O_CREAT | O_EXCL | O_WRONLY, 0600);

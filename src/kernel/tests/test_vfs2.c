@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/falloc.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -236,6 +237,21 @@ int main(void)
 	n = getxattr("/mnt/meta2", ACL_ACCESS, buf, sizeof(buf));
 	check(n > 0, "ACL survives rename");
 	unlink("/mnt/meta2");
+
+	write_file("/mnt/falloc-zero", "abc");
+	fd = open("/mnt/falloc-zero", O_RDWR);
+	check(fd >= 0, "open fallocate zero test");
+	if (fd >= 0) {
+		errno = 0;
+		check(fallocate(fd, 0, 0, 0) == -1 && errno == EINVAL,
+		      "reject zero-length fallocate");
+		errno = 0;
+		check(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+				0, 0) == -1 && errno == EINVAL,
+		      "reject zero-length punch hole");
+		close(fd);
+	}
+	unlink("/mnt/falloc-zero");
 
 	unlink("/mnt/copy-src");
 	unlink("/mnt/copy-dst");

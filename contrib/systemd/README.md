@@ -59,10 +59,14 @@ to succeed, and the fallback warning to appear in the journal.
 
 The script downloads/caches a cloud image under `~/.cache/sagefs-test`, builds a
 host-kernel dracut initramfs, and feeds cloud-init a NoCloud seed over a local
-HTTP server. It does not touch the host's `/tmp` or installed modules.
+HTTP server. It also removes the cloud image's `/boot/efi` mount from the raw
+backing disk before the first boot, because that mount does not exist when the
+image is booted with the host kernel. It does not touch the host's `/tmp` or
+installed modules.
 
 ```bash
-# Requires qemu-system-x86_64, qemu-img, dracut, python3, ssh, and /dev/kvm.
+# Requires qemu-system-x86_64, qemu-img, dracut, python3, ssh, debugfs,
+# sfdisk, and /dev/kvm.
 contrib/systemd/test-systemd-vm.sh
 ```
 
