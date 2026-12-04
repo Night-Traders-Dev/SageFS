@@ -1150,6 +1150,7 @@ static struct inode *sagefs_get_inode(struct super_block *sb,
 		err = sagefs_store_acl(ei, inode, ACL_TYPE_ACCESS, acl);
 		posix_acl_release(acl);
 		if (err) {
+			posix_acl_release(default_acl);
 			iput(inode);
 			*errp = err;
 			return NULL;
