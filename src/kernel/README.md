@@ -18,6 +18,8 @@ sudo make modules_install
 sudo depmod -a
 ```
 
+For DKMS-managed installs, see [`contrib/dkms/`](../../contrib/dkms/README.md).
+
 ## Test
 
 ```bash
