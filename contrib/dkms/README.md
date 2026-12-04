@@ -24,9 +24,10 @@ modinfo sagefs
 
 Remove it with `sudo dkms remove -m sagefs -v $version --all`.
 
-The `sagefs.ko` produced by DKMS lands under
-`/lib/modules/<kver>/kernel/fs/sagefs/` and can be used with the systemd unit
-in [`../systemd/`](../systemd/README.md).
+The `sagefs.ko` produced by DKMS typically lands under
+`/lib/modules/<kver>/updates/dkms/`; use `modinfo -n sagefs` to see the exact
+path on your system. It can be used with the systemd unit in
+[`../systemd/`](../systemd/README.md).
 The source must be installed under `/usr/src/<package>-<version>` for DKMS;
 the commands above copy only the three build inputs, not the generated build
 artifacts.
