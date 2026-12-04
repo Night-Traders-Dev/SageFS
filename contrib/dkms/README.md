@@ -25,8 +25,8 @@ modinfo sagefs
 Remove it with `sudo dkms remove -m sagefs -v $version --all`.
 
 The `sagefs.ko` produced by DKMS lands under
-`/lib/modules/<kver>/updates/dkms/` (or the configured DKMS destination) and
-can be used with the systemd unit in [`../systemd/`](../systemd/README.md).
+`/lib/modules/<kver>/kernel/fs/sagefs/` and can be used with the systemd unit
+in [`../systemd/`](../systemd/README.md).
 The source must be installed under `/usr/src/<package>-<version>` for DKMS;
 the commands above copy only the three build inputs, not the generated build
 artifacts.
@@ -35,3 +35,7 @@ DKMS cannot be exercised without root. Test the configuration in a disposable
 VM or host where installing kernel modules is acceptable. If the build fails,
 check that the running kernel's headers are installed at
 `/lib/modules/$(uname -r)/build`.
+
+On Secure Boot systems the module must be signed. DKMS uses the configured
+signing key/MOK; if no key is enrolled, loading the module can fail even when
+the build succeeds. Enroll the DKMS MOK or disable Secure Boot in the test VM.
