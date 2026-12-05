@@ -53,3 +53,7 @@ sudo apt install ../sagefs-dkms_*.deb ../sagefs-tmp_*.deb
 `sagefs-dkms` installs the DKMS source and registers it with DKMS; `sagefs-tmp`
 installs the unit but does not enable it. See
 [`../systemd/README.md`](../systemd/README.md) before enabling the unit.
+
+`SAGEFS_VM_USE_PACKAGES=1 contrib/systemd/test-systemd-vm.sh` builds and
+installs these packages in the disposable systemd VM, then verifies the
+package unit through a real SageFS boot and tmpfs fallback.

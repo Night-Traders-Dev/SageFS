@@ -70,10 +70,20 @@ installed modules.
 contrib/systemd/test-systemd-vm.sh
 ```
 
-Set `SAGEFS_VM_CACHE` to change the cache directory. This test passed on the
-host-kernel configuration used by SageFS; a retry of the first cloud-image boot
-is built into the harness because that image occasionally crashes in early
-systemd under the host-kernel/initramfs combination.
+Set `SAGEFS_VM_CACHE` to change the cache directory. A retry of the first
+cloud-image boot is built into the harness as a precaution; the `/boot/efi`
+fstab fix lets recent runs boot on the first try.
+
+Set `SAGEFS_VM_USE_PACKAGES=1` to build the Debian packages and install them in
+the VM instead of copying the module and unit manually. That mode also needs
+`dpkg-buildpackage` and `dpkg-parsechangelog`; it verifies the package payload
+and unit path, then copies the host-built module into the guest because the
+guest does not have headers for the host kernel. The guest's apt must be able
+to install the `dkms` dependency:
+
+```bash
+SAGEFS_VM_USE_PACKAGES=1 contrib/systemd/test-systemd-vm.sh
+```
 
 ## Remove
 

@@ -19,6 +19,7 @@ http_pid=
 key="$cache/sagefs-systemd-key"
 log="$cache/sagefs-systemd-vm.log"
 port=${SAGEFS_VM_PORT:-2222}
+use_packages=${SAGEFS_VM_USE_PACKAGES:-0}
 qemu_pid=
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -105,6 +106,9 @@ command -v sfdisk >/dev/null || die "sfdisk is required"
 command -v python3 >/dev/null || die "python3 is required"
 command -v ssh-keygen >/dev/null || die "ssh-keygen is required"
 command -v dracut >/dev/null || die "dracut is required"
+if [ "$use_packages" = 1 ]; then
+	command -v dpkg-buildpackage >/dev/null || die "dpkg-buildpackage is required"
+fi
 [ -r "$kernel" ] || die "cannot read $kernel"
 [ -e /dev/kvm ] || die "/dev/kvm is required"
 
@@ -186,23 +190,63 @@ make -C "$repo_root/src/kernel" CC="${CC:-clang}" LD="${LD:-ld.lld}" \
 	-j"$(nproc)" >/dev/null
 [ -s "$repo_root/src/kernel/sagefs.ko" ] || die "sagefs.ko was not built"
 
+if [ "$use_packages" = 1 ]; then
+	command -v dpkg-parsechangelog >/dev/null || die "dpkg-parsechangelog is required"
+	version=$(dpkg-parsechangelog -l "$repo_root/debian/changelog" -SVersion)
+	upstream_version=${version%-*}
+	say "building Debian packages"
+	(cd "$repo_root" && dpkg-buildpackage -b -us -uc >/dev/null 2>&1) ||
+		die "dpkg-buildpackage failed"
+	deb_dkms="$repo_root/../sagefs-dkms_${version}_all.deb"
+	deb_tmp="$repo_root/../sagefs-tmp_${version}_all.deb"
+	[ -s "$deb_dkms" ] && [ -s "$deb_tmp" ] || die "Debian packages were not built"
+fi
+
 say "booting disposable systemd VM"
 start_vm
 
 say "installing module and unit"
-scp_to "$repo_root/src/kernel/sagefs.ko" \
-	"$repo_root/contrib/systemd/sagefs-tmp" \
-	"$repo_root/contrib/systemd/sagefs-tmp.service" >/dev/null
-ssh_run "set -e
-	sudo mkdir -p /lib/modules/$kver/extra
-	sudo cp /home/ubuntu/sagefs.ko /lib/modules/$kver/extra/sagefs.ko
-	sudo depmod -a $kver 2>/dev/null || true
-	sudo install -m 0755 /home/ubuntu/sagefs-tmp /usr/sbin/sagefs-tmp
-	sudo install -m 0644 /home/ubuntu/sagefs-tmp.service /etc/systemd/system/
-	sudo sed -i '/\\/boot\\/efi/d' /etc/fstab
-	sudo systemctl mask tmp.mount >/dev/null 2>&1 || true
-	sudo systemctl mask multipathd.service >/dev/null 2>&1 || true
-	sudo systemctl enable sagefs-tmp.service >/dev/null" >/dev/null
+scp_to "$repo_root/src/kernel/sagefs.ko" >/dev/null
+if [ "$use_packages" = 1 ]; then
+	scp_to "$deb_dkms" "$deb_tmp" >/dev/null
+	ssh_run "set -e
+		echo 'installing Debian packages'
+		sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \\
+			/home/ubuntu/$(basename "$deb_dkms") \\
+			/home/ubuntu/$(basename "$deb_tmp") >/dev/null 2>&1 || \\
+		{ echo 'retrying package install after apt update'; \\
+		  sudo apt-get update >/dev/null 2>&1; \\
+		  sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \\
+			/home/ubuntu/$(basename "$deb_dkms") \\
+			/home/ubuntu/$(basename "$deb_tmp") >/dev/null; }
+		echo 'package install: ok'
+		test -f /usr/src/sagefs-$upstream_version/dkms.conf
+		echo 'package source: ok'
+		test -x /usr/sbin/sagefs-tmp
+		test -f /usr/lib/systemd/system/sagefs-tmp.service
+		echo 'package files: ok'
+		sudo mkdir -p /lib/modules/$kver/extra
+		sudo cp /home/ubuntu/sagefs.ko /lib/modules/$kver/extra/sagefs.ko
+		sudo depmod -a $kver 2>/dev/null || true
+		sudo sed -i '/\\/boot\\/efi/d' /etc/fstab
+		sudo systemctl mask tmp.mount >/dev/null 2>&1 || true
+		sudo systemctl mask multipathd.service >/dev/null 2>&1 || true
+		sudo systemctl enable sagefs-tmp.service >/dev/null
+		echo 'package unit enabled: ok'"
+else
+	scp_to "$repo_root/contrib/systemd/sagefs-tmp" \
+		"$repo_root/contrib/systemd/sagefs-tmp.service" >/dev/null
+	ssh_run "set -e
+		sudo mkdir -p /lib/modules/$kver/extra
+		sudo cp /home/ubuntu/sagefs.ko /lib/modules/$kver/extra/sagefs.ko
+		sudo depmod -a $kver 2>/dev/null || true
+		sudo install -m 0755 /home/ubuntu/sagefs-tmp /usr/sbin/sagefs-tmp
+		sudo install -m 0644 /home/ubuntu/sagefs-tmp.service /etc/systemd/system/
+		sudo sed -i '/\\/boot\\/efi/d' /etc/fstab
+		sudo systemctl mask tmp.mount >/dev/null 2>&1 || true
+		sudo systemctl mask multipathd.service >/dev/null 2>&1 || true
+		sudo systemctl enable sagefs-tmp.service >/dev/null" >/dev/null
+fi
 
 say "rebooting into SageFS"
 reboot_vm
