@@ -1,0 +1,30 @@
+Source: sagefs
+Section: kernel
+Priority: optional
+Maintainer: Night-Traders-Dev <quegmeister@gmail.com>
+Build-Depends: dpkg-dev
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+Homepage: https://github.com/Night-Traders-Dev/SageFS
+
+Package: sagefs-dkms
+Architecture: all
+Depends: dkms (>= 2.8), kmod
+Recommends: linux-headers-generic | linux-headers
+Description: SageFS in-memory Linux filesystem (DKMS module)
+ SageFS is a nodev Linux filesystem with tmpfs-style mount options,
+ shmem-backed regular-file data, xattrs, and POSIX ACLs. It is intended
+ for disposable or volatile data such as /tmp.
+ .
+ This package contains the kernel module source and DKMS configuration.
+ DKMS rebuilds sagefs.ko against installed kernel headers.
+
+Package: sagefs-tmp
+Architecture: all
+Depends: kmod
+Recommends: sagefs-dkms
+Description: systemd /tmp mount helper for SageFS with tmpfs fallback
+ This package provides a systemd unit and helper that mount /tmp with
+ SageFS and fall back to tmpfs if the module is unavailable or the
+ mount fails. It is not enabled automatically; see the documentation
+ before enabling it on a production host.

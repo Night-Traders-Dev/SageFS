@@ -1,0 +1,74 @@
+#!/usr/bin/make -f
+
+VERSION := $(shell dpkg-parsechangelog -SVersion | sed 's/-[^-]*$$//')
+DEB_VERSION := $(shell dpkg-parsechangelog -SVersion)
+SOURCE_DIR := $(CURDIR)/src/kernel
+
+.PHONY: build clean binary binary-arch binary-indep
+
+build:
+	@version=$$(sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' $(SOURCE_DIR)/dkms.conf); \
+	if [ "$$version" != "$(VERSION)" ]; then \
+		echo "dkms.conf version $$version does not match Debian version $(VERSION)" >&2; \
+		exit 1; \
+	fi
+	@echo "sagefs uses DKMS; the module is built on the target system."
+
+clean:
+	rm -rf debian/sagefs-dkms debian/sagefs-tmp debian/tmp debian/files
+
+binary: binary-indep binary-arch
+
+binary-arch:
+	@echo "No architecture-specific package payload."
+
+binary-indep: build
+	rm -rf debian/sagefs-dkms debian/sagefs-tmp
+	install -d -m 0755 debian/sagefs-dkms debian/sagefs-tmp
+
+	install -d -m 0755 debian/sagefs-dkms/usr debian/sagefs-dkms/usr/src
+	install -d -m 0755 debian/sagefs-dkms/usr/src/sagefs-$(VERSION)
+	install -m 0644 $(SOURCE_DIR)/sagefs.c $(SOURCE_DIR)/Makefile \
+		$(SOURCE_DIR)/dkms.conf debian/sagefs-dkms/usr/src/sagefs-$(VERSION)/
+	install -d -m 0755 debian/sagefs-dkms/usr/share \
+		debian/sagefs-dkms/usr/share/doc
+	install -d -m 0755 debian/sagefs-dkms/usr/share/doc/sagefs-dkms
+	install -m 0644 debian/copyright \
+		debian/sagefs-dkms/usr/share/doc/sagefs-dkms/copyright
+	install -m 0644 src/kernel/README.md \
+		debian/sagefs-dkms/usr/share/doc/sagefs-dkms/README.md
+	gzip -9c debian/changelog > debian/sagefs-dkms/usr/share/doc/sagefs-dkms/changelog.Debian.gz
+	chmod 0644 debian/sagefs-dkms/usr/share/doc/sagefs-dkms/changelog.Debian.gz
+	install -d -m 0755 debian/sagefs-dkms/DEBIAN
+	sed 's/@VERSION@/$(VERSION)/g' debian/sagefs-dkms.postinst.in \
+		> debian/sagefs-dkms/DEBIAN/postinst
+	sed 's/@VERSION@/$(VERSION)/g' debian/sagefs-dkms.prerm.in \
+		> debian/sagefs-dkms/DEBIAN/prerm
+	chmod 0755 debian/sagefs-dkms/DEBIAN/postinst debian/sagefs-dkms/DEBIAN/prerm
+	dpkg-gencontrol -psagefs-dkms -Pdebian/sagefs-dkms
+	dpkg-deb --build --root-owner-group debian/sagefs-dkms \
+		$(CURDIR)/../sagefs-dkms_$(DEB_VERSION)_all.deb
+
+	install -d -m 0755 debian/sagefs-tmp/usr debian/sagefs-tmp/usr/sbin \
+		debian/sagefs-tmp/usr/lib
+	install -d -m 0755 debian/sagefs-tmp/usr/lib/systemd
+	install -d -m 0755 debian/sagefs-tmp/usr/lib/systemd/system
+	install -m 0755 contrib/systemd/sagefs-tmp \
+		debian/sagefs-tmp/usr/sbin/sagefs-tmp
+	install -m 0644 contrib/systemd/sagefs-tmp.service \
+		debian/sagefs-tmp/usr/lib/systemd/system/sagefs-tmp.service
+	install -d -m 0755 debian/sagefs-tmp/usr/share \
+		debian/sagefs-tmp/usr/share/doc
+	install -d -m 0755 debian/sagefs-tmp/usr/share/doc/sagefs-tmp
+	install -m 0644 debian/copyright \
+		debian/sagefs-tmp/usr/share/doc/sagefs-tmp/copyright
+	install -m 0644 contrib/systemd/README.md \
+		debian/sagefs-tmp/usr/share/doc/sagefs-tmp/README.md
+	gzip -9c debian/changelog > debian/sagefs-tmp/usr/share/doc/sagefs-tmp/changelog.Debian.gz
+	chmod 0644 debian/sagefs-tmp/usr/share/doc/sagefs-tmp/changelog.Debian.gz
+	install -d -m 0755 debian/sagefs-tmp/DEBIAN
+	install -m 0755 debian/sagefs-tmp.postinst debian/sagefs-tmp/DEBIAN/postinst
+	install -m 0755 debian/sagefs-tmp.postrm debian/sagefs-tmp/DEBIAN/postrm
+	dpkg-gencontrol -psagefs-tmp -Pdebian/sagefs-tmp
+	dpkg-deb --build --root-owner-group debian/sagefs-tmp \
+		$(CURDIR)/../sagefs-tmp_$(DEB_VERSION)_all.deb

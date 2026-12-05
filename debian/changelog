@@ -1,0 +1,6 @@
+sagefs (0.6.1-1) unstable; urgency=medium
+
+  * Initial Debian packaging for the SageFS kernel driver.
+  * Package the DKMS module and the systemd /tmp mount helper.
+
+ -- Night-Traders-Dev <quegmeister@gmail.com>  Fri, 04 Dec 2026 00:00:00 +0000

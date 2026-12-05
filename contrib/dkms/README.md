@@ -40,3 +40,16 @@ check that the running kernel's headers are installed at
 On Secure Boot systems the module must be signed. DKMS uses the configured
 signing key/MOK; if no key is enrolled, loading the module can fail even when
 the build succeeds. Enroll the DKMS MOK or disable Secure Boot in the test VM.
+
+## Debian packages
+
+The repository also carries Debian packaging at the top level:
+
+```bash
+dpkg-buildpackage -b -us -uc
+sudo apt install ../sagefs-dkms_*.deb ../sagefs-tmp_*.deb
+```
+
+`sagefs-dkms` installs the DKMS source and registers it with DKMS; `sagefs-tmp`
+installs the unit but does not enable it. See
+[`../systemd/README.md`](../systemd/README.md) before enabling the unit.
