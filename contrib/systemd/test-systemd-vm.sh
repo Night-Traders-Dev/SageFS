@@ -272,4 +272,17 @@ ssh_run 'set -e
 	! lsmod | grep -q "^sagefs "
 	journalctl -b -u sagefs-tmp.service | grep -q "falling back to tmpfs"' >/dev/null
 say "PASS: real systemd fallback mounted tmpfs at /tmp"
+
+if [ "$use_packages" = 1 ]; then
+	say "removing Debian packages"
+	ssh_run "set -e
+		sudo env DEBIAN_FRONTEND=noninteractive apt-get remove -y \
+			sagefs-tmp sagefs-dkms >/dev/null
+		! test -e /usr/sbin/sagefs-tmp
+		! test -e /usr/lib/systemd/system/sagefs-tmp.service
+		! test -e /etc/systemd/system/local-fs.target.wants/sagefs-tmp.service
+		! test -e /usr/src/sagefs-$upstream_version" >/dev/null
+	say "PASS: package removal cleaned up the unit and source"
+fi
+
 say "logs: $log"

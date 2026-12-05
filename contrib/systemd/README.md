@@ -79,7 +79,8 @@ the VM instead of copying the module and unit manually. That mode also needs
 `dpkg-buildpackage` and `dpkg-parsechangelog`; it verifies the package payload
 and unit path, then copies the host-built module into the guest because the
 guest does not have headers for the host kernel. The guest's apt must be able
-to install the `dkms` dependency:
+to install the `dkms` dependency. It also removes the packages at the end to
+check that the unit and DKMS source are cleaned up:
 
 ```bash
 SAGEFS_VM_USE_PACKAGES=1 contrib/systemd/test-systemd-vm.sh

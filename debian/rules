@@ -84,6 +84,7 @@ binary-indep: build
 	chmod 0644 debian/sagefs-tmp/usr/share/doc/sagefs-tmp/changelog.Debian.gz
 	install -d -m 0755 debian/sagefs-tmp/DEBIAN
 	install -m 0755 debian/sagefs-tmp.postinst debian/sagefs-tmp/DEBIAN/postinst
+	install -m 0755 debian/sagefs-tmp.prerm debian/sagefs-tmp/DEBIAN/prerm
 	install -m 0755 debian/sagefs-tmp.postrm debian/sagefs-tmp/DEBIAN/postrm
 	dpkg-gencontrol -psagefs-tmp -Pdebian/sagefs-tmp
 	cd debian/sagefs-tmp && \

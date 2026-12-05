@@ -1,3 +1,9 @@
+sagefs (0.6.1-3) unstable; urgency=medium
+
+  * Disable the systemd unit when removing sagefs-tmp.
+
+ -- Night-Traders-Dev <quegmeister@gmail.com>  Sat, 05 Dec 2026 09:00:00 +0000
+
 sagefs (0.6.1-2) unstable; urgency=medium
 
   * Clean up Debian packaging metadata and rules targets.
