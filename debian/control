@@ -1,10 +1,7 @@
 Source: sagefs
 Section: kernel
-Priority: optional
 Maintainer: Night-Traders-Dev <quegmeister@gmail.com>
-Build-Depends: dpkg-dev
-Standards-Version: 4.6.2
-Rules-Requires-Root: no
+Standards-Version: 4.7.4
 Homepage: https://github.com/Night-Traders-Dev/SageFS
 
 Package: sagefs-dkms

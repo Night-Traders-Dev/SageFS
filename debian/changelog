@@ -1,3 +1,11 @@
+sagefs (0.6.1-2) unstable; urgency=medium
+
+  * Clean up Debian packaging metadata and rules targets.
+  * Install a manual page and md5sums, and avoid timestamped gzip files.
+  * Document the systemd unit and update the package documentation.
+
+ -- Night-Traders-Dev <quegmeister@gmail.com>  Sat, 05 Dec 2026 08:30:00 +0000
+
 sagefs (0.6.1-1) unstable; urgency=medium
 
   * Initial Debian packaging for the SageFS kernel driver.

@@ -1,0 +1,53 @@
+.TH SAGEFS-TMP 8 "2026-12-05" "SageFS" "System Administration"
+.SH NAME
+sagefs-tmp \- mount /tmp with SageFS and fall back to tmpfs
+.SH SYNOPSIS
+.B sagefs-tmp
+.SH DESCRIPTION
+.B sagefs-tmp
+mounts a SageFS instance on
+.IR /tmp .
+If the module cannot be loaded or the mount fails, it logs a warning and
+mounts tmpfs with the same limits instead.
+.PP
+The helper is intended to be started by
+.BR sagefs-tmp.service (8)
+during early boot.  It refuses to mount over a
+.I /tmp
+symlink and does nothing if
+.I /tmp
+is already mounted.
+.SH ENVIRONMENT
+.TP
+.B SAGEFS_TMP_SIZE
+Size limit passed to the filesystem, in bytes or with a
+.BR k ,
+.BR M ,
+or
+.B G
+suffix.  The default is
+.BR 512M .
+.TP
+.B SAGEFS_TMP_INODES
+Inode limit.  The default is
+.BR 1M .
+.TP
+.B SAGEFS_TMP_MODE
+Mount mode, masked to four octal digits.  The default is
+.BR 1777 .
+.PP
+The helper always applies
+.BR nosuid ,
+.BR nodev ,
+and
+.BR noexec .
+.SH EXIT STATUS
+The helper exits successfully after mounting either SageFS or tmpfs.
+It exits unsuccessfully only when
+.I /tmp
+is a symlink or the fallback mount also fails.
+.SH SEE ALSO
+.BR findmnt (8),
+.BR mount (8),
+.BR modprobe (8),
+.BR systemd.special (7)

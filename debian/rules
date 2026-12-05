@@ -4,9 +4,14 @@ VERSION := $(shell dpkg-parsechangelog -SVersion | sed 's/-[^-]*$$//')
 DEB_VERSION := $(shell dpkg-parsechangelog -SVersion)
 SOURCE_DIR := $(CURDIR)/src/kernel
 
-.PHONY: build clean binary binary-arch binary-indep
+.PHONY: build build-arch build-indep clean binary binary-arch binary-indep
 
-build:
+build: build-arch build-indep
+
+build-arch:
+	@echo "No architecture-specific build step."
+
+build-indep:
 	@version=$$(sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' $(SOURCE_DIR)/dkms.conf); \
 	if [ "$$version" != "$(VERSION)" ]; then \
 		echo "dkms.conf version $$version does not match Debian version $(VERSION)" >&2; \
@@ -17,10 +22,9 @@ build:
 clean:
 	rm -rf debian/sagefs-dkms debian/sagefs-tmp debian/tmp debian/files
 
-binary: binary-indep binary-arch
+binary: binary-arch binary-indep
 
 binary-arch:
-	@echo "No architecture-specific package payload."
 
 binary-indep: build
 	rm -rf debian/sagefs-dkms debian/sagefs-tmp
@@ -37,7 +41,7 @@ binary-indep: build
 		debian/sagefs-dkms/usr/share/doc/sagefs-dkms/copyright
 	install -m 0644 src/kernel/README.md \
 		debian/sagefs-dkms/usr/share/doc/sagefs-dkms/README.md
-	gzip -9c debian/changelog > debian/sagefs-dkms/usr/share/doc/sagefs-dkms/changelog.Debian.gz
+	gzip -9nc debian/changelog > debian/sagefs-dkms/usr/share/doc/sagefs-dkms/changelog.Debian.gz
 	chmod 0644 debian/sagefs-dkms/usr/share/doc/sagefs-dkms/changelog.Debian.gz
 	install -d -m 0755 debian/sagefs-dkms/DEBIAN
 	sed 's/@VERSION@/$(VERSION)/g' debian/sagefs-dkms.postinst.in \
@@ -46,6 +50,9 @@ binary-indep: build
 		> debian/sagefs-dkms/DEBIAN/prerm
 	chmod 0755 debian/sagefs-dkms/DEBIAN/postinst debian/sagefs-dkms/DEBIAN/prerm
 	dpkg-gencontrol -psagefs-dkms -Pdebian/sagefs-dkms
+	cd debian/sagefs-dkms && \
+		find . -type f ! -path './DEBIAN/*' -printf '%P\0' | \
+		LC_ALL=C sort -z | xargs -0 md5sum > DEBIAN/md5sums
 	dpkg-deb --build --root-owner-group debian/sagefs-dkms \
 		$(CURDIR)/../sagefs-dkms_$(DEB_VERSION)_all.deb
 
@@ -64,11 +71,23 @@ binary-indep: build
 		debian/sagefs-tmp/usr/share/doc/sagefs-tmp/copyright
 	install -m 0644 contrib/systemd/README.md \
 		debian/sagefs-tmp/usr/share/doc/sagefs-tmp/README.md
-	gzip -9c debian/changelog > debian/sagefs-tmp/usr/share/doc/sagefs-tmp/changelog.Debian.gz
+	install -d -m 0755 debian/sagefs-tmp/usr/share/man
+	install -d -m 0755 debian/sagefs-tmp/usr/share/man/man8
+	gzip -9nc debian/sagefs-tmp.8 > \
+		debian/sagefs-tmp/usr/share/man/man8/sagefs-tmp.8.gz
+	chmod 0644 debian/sagefs-tmp/usr/share/man/man8/sagefs-tmp.8.gz
+	install -d -m 0755 debian/sagefs-tmp/usr/share/lintian
+	install -d -m 0755 debian/sagefs-tmp/usr/share/lintian/overrides
+	install -m 0644 debian/sagefs-tmp.lintian-overrides \
+		debian/sagefs-tmp/usr/share/lintian/overrides/sagefs-tmp
+	gzip -9nc debian/changelog > debian/sagefs-tmp/usr/share/doc/sagefs-tmp/changelog.Debian.gz
 	chmod 0644 debian/sagefs-tmp/usr/share/doc/sagefs-tmp/changelog.Debian.gz
 	install -d -m 0755 debian/sagefs-tmp/DEBIAN
 	install -m 0755 debian/sagefs-tmp.postinst debian/sagefs-tmp/DEBIAN/postinst
 	install -m 0755 debian/sagefs-tmp.postrm debian/sagefs-tmp/DEBIAN/postrm
 	dpkg-gencontrol -psagefs-tmp -Pdebian/sagefs-tmp
+	cd debian/sagefs-tmp && \
+		find . -type f ! -path './DEBIAN/*' -printf '%P\0' | \
+		LC_ALL=C sort -z | xargs -0 md5sum > DEBIAN/md5sums
 	dpkg-deb --build --root-owner-group debian/sagefs-tmp \
 		$(CURDIR)/../sagefs-tmp_$(DEB_VERSION)_all.deb

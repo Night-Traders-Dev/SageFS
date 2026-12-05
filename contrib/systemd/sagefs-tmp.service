@@ -1,5 +1,6 @@
 [Unit]
 Description=Mount /tmp with SageFS (tmpfs fallback)
+Documentation=man:sagefs-tmp(8)
 ConditionPathIsSymbolicLink=!/tmp
 DefaultDependencies=no
 Conflicts=umount.target
