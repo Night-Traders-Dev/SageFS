@@ -197,7 +197,7 @@ ssh_run "set -e
 	sudo mkdir -p /lib/modules/$kver/extra
 	sudo cp /home/ubuntu/sagefs.ko /lib/modules/$kver/extra/sagefs.ko
 	sudo depmod -a $kver 2>/dev/null || true
-	sudo install -m 0755 /home/ubuntu/sagefs-tmp /usr/local/sbin/sagefs-tmp
+	sudo install -m 0755 /home/ubuntu/sagefs-tmp /usr/sbin/sagefs-tmp
 	sudo install -m 0644 /home/ubuntu/sagefs-tmp.service /etc/systemd/system/
 	sudo sed -i '/\\/boot\\/efi/d' /etc/fstab
 	sudo systemctl mask tmp.mount >/dev/null 2>&1 || true

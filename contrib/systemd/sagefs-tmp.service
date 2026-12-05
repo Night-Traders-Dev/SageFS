@@ -8,7 +8,7 @@ After=swap.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/sagefs-tmp
+ExecStart=/usr/sbin/sagefs-tmp
 RemainAfterExit=yes
 TimeoutStartSec=30s
 

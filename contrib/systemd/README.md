@@ -12,7 +12,7 @@ Test it in a disposable VM before enabling it on a host.
 sudo make -C src/kernel modules_install
 sudo depmod -a
 
-sudo install -m 0755 contrib/systemd/sagefs-tmp /usr/local/sbin/sagefs-tmp
+sudo install -m 0755 contrib/systemd/sagefs-tmp /usr/sbin/sagefs-tmp
 sudo install -m 0644 contrib/systemd/sagefs-tmp.service /etc/systemd/system/
 sudo systemctl mask tmp.mount
 sudo systemctl daemon-reload
@@ -80,7 +80,7 @@ systemd under the host-kernel/initramfs combination.
 ```bash
 sudo systemctl disable --now sagefs-tmp.service
 sudo systemctl unmask tmp.mount
-sudo rm /usr/local/sbin/sagefs-tmp
+sudo rm /usr/sbin/sagefs-tmp
 sudo rm /etc/systemd/system/sagefs-tmp.service
 sudo systemctl daemon-reload
 ```
