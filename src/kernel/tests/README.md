@@ -13,7 +13,8 @@ make
 
 The resulting binaries are statically linked. `test_stress` uses pthreads and
 accepts an optional duration in seconds (default 8; the QEMU init uses 20).
-Run at least one 60-second soak before release.
+Run at least one 180-second soak, plus the 180-second `fsstress` and 5000
+operation `fsx` runs, before release.
 
 ## Coverage
 
@@ -23,17 +24,20 @@ Run at least one 60-second soak before release.
 - `test_tmpfs`: default 1777 sticky root, sticky-bit deletion rules,
   `mode=`/`uid=`/`gid=`, `size=` (including percentages and `0`),
   `nr_blocks=`/`nr_inodes=`, `noswap`, `show_options` reporting, remount
-  size/inode updates with usage checks, symlink page accounting against the
+  size/inode updates with usage checks, finite/unlimited remount transitions,
+  rejected root mode/ownership remounts, symlink page accounting against the
   size limit, combined symlink/data limit enforcement, xattr block
   accounting including replacement and unlink, rejected overflow in
   percentage sizes, a maximum decimal size that does not wrap to unlimited,
-  hardened `nosuid,nodev,noexec` mount flags, and a non-root `/tmp` workload.
+  hardened `nosuid,nodev,noexec` mount flags, module removal rejection while
+  mounted, and a non-root `/tmp` workload.
 - `test_vfs`: splice in both directions, sendfile, `copy_file_range`,
   `SEEK_DATA`/`SEEK_HOLE`, mmap beyond EOF, partial-page truncate, file and
   directory rename, hardlinks, symlinks, and `rmdir` behavior.
 - `test_vfs2`: offset copies/splice/sendfile, open-unlink, rename-while-open,
   `MAP_PRIVATE`, sync/fadvise, `RENAME_EXCHANGE`, zero-length fallocate
-  rejection, and xattr/ACL preservation across rename.
+  rejection, unaligned punch-hole/zero-range operations, `O_TMPFILE` plus
+  `linkat(AT_EMPTY_PATH)`, and xattr/ACL preservation across rename.
 - `test_stress`: concurrent writes, reads, truncate, fallocate, xattr/ACL
   updates, stat/lseek, link/unlink, mkdir/rmdir, file create/rename/unlink
   churn, and symlink churn.
@@ -79,13 +83,14 @@ the same QEMU initramfs. Build static copies, add them to the initramfs, mount
 SageFS, and run for example:
 
 ```bash
-fsstress -d /mnt/fsstress --duration=60 -p 4 -s 7 \
+fsstress -d /mnt/fsstress --duration=180 -p 4 -s 7 \
 	-f bulkstat=0 -f bulkstat1=0 -f resvsp=0 -f unresvsp=0 \
 	-f exchangerange=0 -f snapshot=0 -f subvol_create=0 -f subvol_delete=0
 rm -rf /mnt/fsstress
-fsx -N 1000 -l 1048576 -F -H -z -Y -C -I -J -B /mnt/fsxfile
+fsx -N 5000 -l 1048576 -F -H -z -Y -C -I -J -B /mnt/fsxfile
 ```
 
-Disable XFS-only and unsupported range operations in the harness. The 60-second
+Disable XFS-only and unsupported range operations in the harness. The 180-second
 `fsstress` run filled the 64 MiB test mount, so clean the filesystem between
-runs. `fsx` completed 1000 operations successfully after cleanup.
+runs. `fsx` completed 5000 operations successfully after cleanup. A 180-second
+`test_stress` run is the release soak.

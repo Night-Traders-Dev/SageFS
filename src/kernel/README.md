@@ -75,8 +75,13 @@ Kernel VFS regression tests live in `tests/`; build them with
   RAM and `0` means unlimited; `mode=` defaults to `1777` (sticky), and
   `uid=`/`gid=` set the root owner. `noswap` is forwarded to the private
   tmpfs backing. `size=` and `nr_inodes=` can be changed with
-  `mount -o remount`; `noswap` can only be enabled at mount time.
+  `mount -o remount`, including switching between a finite limit and `0`
+  (unlimited) when current usage fits; root `mode=`/`uid=`/`gid=` cannot be
+  changed on remount, and `noswap` can only be enabled at mount time.
   `statfs`/`df` and `show_options` report the configured values.
+- A hidden one-page reserve file is allocated in the backing tmpfs. It is
+  excluded from `statfs`/accounting but prevents the previous off-by-one when
+  non-backed metadata and regular-file data both reach `size=`.
 - Extended attributes support the `user.*`, `trusted.*`, and `security.*`
   namespaces. In-memory xattr storage is charged against `size=`, including
   replacement deltas and unlink/eviction cleanup. POSIX access and default
@@ -84,6 +89,10 @@ Kernel VFS regression tests live in `tests/`; build them with
   permission checks, `getfacl`/`setfacl`, ACL inheritance, `listxattr`, and
   chmod mask updates. ACL storage is also charged against `size=` and freed
   when replaced or evicted.
+- New inodes call `security_inode_init_security()` and persist the returned
+  `security.*` xattrs for `mknod`, `symlink`, and `O_TMPFILE`. The guest test
+  suite runs without an active LSM, so SELinux/AppArmor label initialization
+  is compile-tested but not yet exercised end to end.
 - `fallocate` supports allocation, `PUNCH_HOLE`, `ZERO_RANGE`, and
   `KEEP_SIZE`; zero-length ranges are rejected with `-EINVAL`, and
   `UNSHARE_RANGE` is a no-op. `COLLAPSE_RANGE`, `INSERT_RANGE`, and
@@ -104,20 +113,22 @@ Kernel VFS regression tests live in `tests/`; build them with
     `nosuid,nodev,noexec` enforcement,
     and a real `/tmp` mount exercised as a non-root user with
     `mkstemp`/rename/unlink.
-  - xattr, fallocate, mmap, truncate, splice in both directions, sendfile,
-    `copy_file_range`, `SEEK_DATA`/`SEEK_HOLE`, `O_TMPFILE`, ACL
-    set/get/list/remove, ACL permission enforcement and block accounting,
-    chmod mask updates, default-ACL inheritance, zero-length fallocate
-    rejection, and `rmmod` checks passed.
+  - xattr, fallocate (including unaligned punch/zero ranges and extension),
+    mmap, truncate, splice in both directions, sendfile,
+    `copy_file_range`, `SEEK_DATA`/`SEEK_HOLE`, `O_TMPFILE` plus
+    `linkat(AT_EMPTY_PATH)`, ACL set/get/list/remove, ACL permission
+    enforcement and block accounting, chmod mask updates, default-ACL
+    inheritance, zero-length fallocate rejection, and rejection of module
+    removal while mounted passed.
   - VFS stress passed with concurrent writes, reads, truncate, fallocate,
     xattr/ACL updates, stat/lseek, link/unlink, mkdir/rmdir, file
     create/rename/unlink churn, and symlink churn, plus mmap-beyond-EOF SIGBUS
     and partial-page truncate checks.
-  - A 60-second stress soak passed after explicitly initializing the per-inode
-    backing pointer; the first 60-second run exposed a stale-pointer GPF in
+  - A 180-second stress soak passed after explicitly initializing the per-inode
+    backing pointer; an earlier 60-second run exposed a stale-pointer GPF in
     `fput()` during unlink.
-  - xfstests `fsstress` ran for 60 seconds with 4 processes against a 64 MiB
-    SageFS mount (filling it and forcing cleanup) and `fsx` completed 1000
+  - xfstests `fsstress` ran for 180 seconds with 4 processes against a 64 MiB
+    SageFS mount (filling it and forcing cleanup) and `fsx` completed 5000
     operations; both passed, including concurrent metadata/data churn.
   - A disposable systemd VM booted with the module and unit installed and
     mounted SageFS at `/tmp`; after disabling the module and rebooting, the same
@@ -125,27 +136,37 @@ Kernel VFS regression tests live in `tests/`; build them with
 - An optional systemd early-boot example with a tmpfs fallback lives in
   [`contrib/systemd/`](../../contrib/systemd/README.md).
 - The nodev driver now supports tmpfs-style `/tmp` mount options, sticky
-  directory semantics, and remount updates for size/inode limits. It is still
-  not a production `/tmp` replacement: ACLs are in-memory only, remount cannot
-  change root mode/ownership, and block-device support (`get_tree_bdev`),
-  on-disk superblock/inode parsing, and on-disk fsck are not implemented. The
-  in-memory driver is useful for VFS testing and isolated tmpfs experiments;
-  the on-disk SageFS implementation remains the authoritative filesystem
-  format.
+  directory semantics, remount updates for finite/unlimited size and inode
+  limits, combined metadata/data limit accounting, and LSM label
+  initialization. It is still not a production `/tmp` replacement: ACLs and
+  xattrs are in-memory only, remount cannot change root mode/ownership,
+  block-device support (`get_tree_bdev`), on-disk superblock/inode parsing,
+  and on-disk fsck are not implemented, and the combined limit has a narrow
+  concurrent-allocation race because backing tmpfs charges are not serialized
+  with non-backed metadata charges. The in-memory driver is useful for VFS
+  testing and isolated tmpfs experiments; the on-disk SageFS implementation
+  remains the authoritative filesystem format.
 
 ## Production Readiness
 
-SageFS is not yet a drop-in production `/tmp` replacement. Before using it on
-a host:
+SageFS is not yet a drop-in production `/tmp` replacement. The nodev driver
+has passed the standalone VFS suite, a 180-second stress soak, 180 seconds of
+`fsstress`, 5000 `fsx` operations, and memory-pressure/swap checks, but it has
+not had a full `xfstests` qualification or an active-LSM run. Before using it
+on a host:
 
 - Set explicit `size=` and `nr_inodes=` limits; never use `size=0`.
 - Mount with `nosuid,nodev,noexec` and keep the default `mode=1777`.
 - Test the systemd fallback in a disposable VM and confirm the host still
   boots if `sagefs.ko` is missing or the mount fails.
-- Run a long soak with memory pressure and swap, plus security/mount-option
-  testing. The current suite includes a 20-second test_stress run, a 60-second
-  fsstress run, and fsx, but not a full `xfstests` qualification.
+- Run the long soak with memory pressure and swap again on the target kernel.
+  The current suite includes a 180-second `test_stress` run, a 180-second
+  `fsstress` run, and 5000 `fsx` operations, but not a full `xfstests`
+  qualification.
 - Treat all contents as volatile: this driver has no on-disk format, fsck, or
   crash recovery. Reboots and module unloads lose data.
 - Pin the module to the exact kernel build and monitor `dmesg` for `ENOSPC`,
   allocation failures, or warnings.
+- Do not rely on the combined `size=` limit being exact under concurrent
+  regular-file writes and non-backed metadata charges until the backing-tmpfs
+  accounting race is closed.

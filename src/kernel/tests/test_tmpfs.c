@@ -7,6 +7,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/xattr.h>
 #include <sys/types.h>
@@ -210,6 +211,31 @@ int main(void)
 	errno = 0;
 	check(mount(NULL, "/mnt6", NULL, MS_REMOUNT, "noswap") != 0 &&
 	      errno == EINVAL, "reject enabling noswap on remount");
+	check(mount(NULL, "/mnt6", NULL, MS_REMOUNT, "size=0") == 0,
+	      "remount to unlimited size");
+	check(statfs("/mnt6", &sfs) == 0 && sfs.f_blocks == 0,
+	      "remount size=0 reports unlimited blocks");
+	check(mount(NULL, "/mnt6", NULL, MS_REMOUNT, "size=2M") == 0,
+	      "remount from unlimited to a finite size");
+	check(statfs("/mnt6", &sfs) == 0 && sfs.f_blocks == 512,
+	      "remount finite size applied");
+	check(mount(NULL, "/mnt6", NULL, MS_REMOUNT, "nr_inodes=0") == 0,
+	      "remount to unlimited inodes");
+	check(statfs("/mnt6", &sfs) == 0 && sfs.f_files == 0,
+	      "remount nr_inodes=0 reports unlimited inodes");
+	check(mount(NULL, "/mnt6", NULL, MS_REMOUNT, "nr_inodes=64") == 0,
+	      "remount from unlimited inodes");
+	check(statfs("/mnt6", &sfs) == 0 && sfs.f_files == 64,
+	      "remount inode limit applied");
+	errno = 0;
+	check(mount(NULL, "/mnt6", NULL, MS_REMOUNT, "mode=0700") != 0 &&
+	      errno == EINVAL, "reject root mode change on remount");
+	errno = 0;
+	check(mount(NULL, "/mnt6", NULL, MS_REMOUNT, "uid=1234") != 0 &&
+	      errno == EINVAL, "reject root uid change on remount");
+	errno = 0;
+	check(mount(NULL, "/mnt6", NULL, MS_REMOUNT, "gid=1234") != 0 &&
+	      errno == EINVAL, "reject root gid change on remount");
 	check(unlink("/mnt6/file") == 0, "unlink remount test file");
 	check(umount("/mnt6") == 0, "unmount /mnt6");
 	check(rmdir("/mnt6") == 0, "remove /mnt6");
@@ -323,6 +349,41 @@ int main(void)
 	check(umount("/mnt11") == 0, "unmount /mnt11");
 	check(rmdir("/mnt11") == 0, "remove /mnt11");
 
+	check(mkdir("/mnt15", 0755) == 0, "create /mnt15");
+	check(mount_sagefs("/mnt15", "size=8192,nr_inodes=8") == 0,
+	      "mount full non-backed usage filesystem");
+	check(statfs("/mnt15", &sfs) == 0 && sfs.f_bfree == 2,
+	      "full non-backed usage starts with two free blocks");
+	check(symlink("target", "/mnt15/sym1") == 0,
+	      "create first full-usage symlink");
+	check(symlink("target", "/mnt15/sym2") == 0,
+	      "create second full-usage symlink");
+	check(statfs("/mnt15", &sfs) == 0 && sfs.f_bfree == 0,
+	      "symlinks consume the full size limit");
+	fd = open("/mnt15/file", O_CREAT | O_EXCL | O_WRONLY, 0600);
+	check(fd >= 0, "create data file at full non-backed usage");
+	if (fd >= 0) {
+		char buf[4096];
+
+		memset(buf, 'x', sizeof(buf));
+		errno = 0;
+		check(pwrite(fd, buf, sizeof(buf), 0) < 0 && errno == ENOSPC,
+		      "data write rejected when symlinks fill the limit");
+		check(unlink("/mnt15/sym1") == 0,
+		      "free one symlink from the full limit");
+		check(pwrite(fd, buf, sizeof(buf), 0) == sizeof(buf),
+		      "data write succeeds after freeing a symlink block");
+		check(statfs("/mnt15", &sfs) == 0 && sfs.f_bfree == 0,
+		      "data and symlink share the full limit");
+		close(fd);
+	}
+	check(unlink("/mnt15/file") == 0, "unlink full-usage data file");
+	check(unlink("/mnt15/sym2") == 0, "unlink full-usage symlink");
+	check(statfs("/mnt15", &sfs) == 0 && sfs.f_bfree == 2,
+	      "full-usage blocks are freed");
+	check(umount("/mnt15") == 0, "unmount /mnt15");
+	check(rmdir("/mnt15") == 0, "remove /mnt15");
+
 	check(mkdir("/mnt12", 0755) == 0, "create /mnt12");
 	check(mkdir("/mnt13", 0755) == 0, "create /mnt13");
 	errno = 0;
@@ -421,6 +482,11 @@ int main(void)
 		      "non-root mkstemp/rename/unlink in /tmp");
 	}
 	check(umount("/tmp") == 0, "unmount /tmp");
+
+	errno = 0;
+	check(syscall(SYS_delete_module, "sagefs", O_NONBLOCK) == -1 &&
+	      (errno == EBUSY || errno == EAGAIN),
+	      "rmmod while mounted fails");
 
 	check(unlink("/mnt/root-owned") == 0, "unlink root-owned file");
 	check(rmdir("/mnt/rootdir") == 0, "remove root-owned directory");

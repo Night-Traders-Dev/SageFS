@@ -1,3 +1,14 @@
+sagefs (0.6.1-4) unstable; urgency=medium
+
+  * Harden combined size accounting with a backing reserve block and expand
+    VFS coverage for unaligned fallocate, O_TMPFILE linking, and module
+    removal while mounted.
+  * Support finite/unlimited remount transitions and initialize LSM security
+    labels for new inodes.
+  * Document the long soak and production limitations.
+
+ -- Night-Traders-Dev <quegmeister@gmail.com>  Sat, 05 Dec 2026 11:00:00 +0000
+
 sagefs (0.6.1-3) unstable; urgency=medium
 
   * Disable the systemd unit when removing sagefs-tmp.

@@ -61,6 +61,17 @@ static void check_file(const char *path, const char *data)
 	      "file contents");
 }
 
+static int bytes_are(const unsigned char *buf, size_t len, unsigned char value)
+{
+	size_t i;
+
+	for (i = 0; i < len; i++)
+		if (buf[i] != value)
+			return 0;
+
+	return 1;
+}
+
 static int set_acl(const char *path)
 {
 	uint16_t tags[] = { ACL_USER_OBJ, ACL_USER, ACL_GROUP_OBJ, ACL_MASK, ACL_OTHER };
@@ -252,6 +263,66 @@ int main(void)
 		close(fd);
 	}
 	unlink("/mnt/falloc-zero");
+
+	fd = open("/mnt/falloc-range", O_CREAT | O_RDWR | O_TRUNC, 0600);
+	check(fd >= 0, "open unaligned fallocate file");
+	if (fd >= 0) {
+		unsigned char data[12288];
+		unsigned char rbuf[12288];
+		struct stat st;
+
+		memset(data, 'A', sizeof(data));
+		check(write(fd, data, sizeof(data)) == sizeof(data),
+		      "write unaligned fallocate data");
+		check(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+				100, 200) == 0,
+		      "punch unaligned hole");
+		check(pread(fd, rbuf, 100, 0) == 100 &&
+		      bytes_are(rbuf, 100, 'A'),
+		      "punch preserves data before range");
+		check(pread(fd, rbuf, 200, 100) == 200 &&
+		      bytes_are(rbuf, 200, 0),
+		      "punch zeroes unaligned range");
+		check(pread(fd, rbuf, 300, 300) == 300 &&
+		      bytes_are(rbuf, 300, 'A'),
+		      "punch preserves data after range");
+		check(fstat(fd, &st) == 0 && st.st_size == sizeof(data),
+		      "punch preserves file size");
+		check(fallocate(fd, FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE,
+				1000, 500) == 0,
+		      "zero unaligned range");
+		check(pread(fd, rbuf, 500, 1000) == 500 &&
+		      bytes_are(rbuf, 500, 0),
+		      "zero range clears unaligned data");
+		check(pread(fd, rbuf, 100, 900) == 100 &&
+		      bytes_are(rbuf, 100, 'A'),
+		      "zero range preserves preceding data");
+		check(pread(fd, rbuf, 100, 1500) == 100 &&
+		      bytes_are(rbuf, 100, 'A'),
+		      "zero range preserves following data");
+		check(fallocate(fd, FALLOC_FL_ZERO_RANGE,
+				sizeof(data), 4096) == 0,
+		      "zero range extends file");
+		check(fstat(fd, &st) == 0 &&
+		      st.st_size == (off_t)sizeof(data) + 4096,
+		      "zero range updates file size");
+		check(pread(fd, rbuf, 4096, sizeof(data)) == 4096 &&
+		      bytes_are(rbuf, 4096, 0),
+		      "zero range initializes extended range");
+		close(fd);
+	}
+	unlink("/mnt/falloc-range");
+
+	fd = open("/mnt", O_TMPFILE | O_RDWR, 0600);
+	check(fd >= 0, "open O_TMPFILE");
+	if (fd >= 0) {
+		check(write(fd, "tmpfile", 7) == 7, "write O_TMPFILE");
+		check(linkat(fd, "", AT_FDCWD, "/mnt/tmpfile-linked",
+			     AT_EMPTY_PATH) == 0, "link O_TMPFILE");
+		close(fd);
+		check_file("/mnt/tmpfile-linked", "tmpfile");
+		unlink("/mnt/tmpfile-linked");
+	}
 
 	unlink("/mnt/copy-src");
 	unlink("/mnt/copy-dst");

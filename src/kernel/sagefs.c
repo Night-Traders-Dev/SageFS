@@ -35,6 +35,7 @@
 #include <linux/posix_acl.h>
 #include <linux/posix_acl_xattr.h>
 #include <linux/iversion.h>
+#include <linux/security.h>
 
 #define SAGEFS_MAGIC 0x53414745
 #define SAGEFS_NAME_MAX 255
@@ -76,6 +77,8 @@ struct sagefs_sb_info {
 	atomic_long_t used_blocks;
 	atomic_long_t used_inodes;
 	struct vfsmount *backing_mnt;
+	struct file *reserve;
+	unsigned long reserve_blocks;
 };
 
 static void sagefs_free_xattrs(struct sagefs_inode_info *ei);
@@ -359,14 +362,11 @@ static int sagefs_xattr_get(const struct xattr_handler *handler,
 	return ret;
 }
 
-static int sagefs_xattr_set(const struct xattr_handler *handler,
-			    struct mnt_idmap *idmap, struct dentry *dentry,
-			    struct inode *inode, const char *name,
-			    const void *value, size_t size, int flags)
+static int sagefs_store_xattr(struct inode *inode, const char *full_name,
+			      const void *value, size_t size, int flags)
 {
 	struct sagefs_inode_info *ei = SAGEFS_I(inode);
 	struct sagefs_xattr *xattr;
-	const char *full_name = xattr_full_name(handler, name);
 	unsigned long blocks = DIV_ROUND_UP(size + strlen(full_name) + 1 +
 					    sizeof(struct sagefs_xattr),
 					    PAGE_SIZE);
@@ -443,6 +443,42 @@ static int sagefs_xattr_set(const struct xattr_handler *handler,
 	}
 	kvfree(copy);
 	return ret;
+}
+
+static int sagefs_xattr_set(const struct xattr_handler *handler,
+			    struct mnt_idmap *idmap, struct dentry *dentry,
+			    struct inode *inode, const char *name,
+			    const void *value, size_t size, int flags)
+{
+	return sagefs_store_xattr(inode, xattr_full_name(handler, name),
+				  value, size, flags);
+}
+
+static int sagefs_initxattrs(struct inode *inode,
+			     const struct xattr *xattr_array, void *fs_data)
+{
+	const struct xattr *xattr;
+	int error;
+
+	(void)fs_data;
+	for (xattr = xattr_array; xattr->name; xattr++) {
+		error = sagefs_store_xattr(inode, xattr->name, xattr->value,
+					   xattr->value_len, 0);
+		if (error)
+			return error;
+	}
+
+	return 0;
+}
+
+static int sagefs_init_security(struct inode *inode, struct inode *dir,
+				const struct qstr *qstr)
+{
+	int error;
+
+	error = security_inode_init_security(inode, dir, qstr,
+					     sagefs_initxattrs, NULL);
+	return error == -EOPNOTSUPP ? 0 : error;
 }
 
 static ssize_t sagefs_listxattr(struct dentry *dentry, char *buffer,
@@ -537,8 +573,11 @@ static void sagefs_update_backing_limit(struct sagefs_sb_info *sbi)
 		unsigned long nonbacked =
 			(unsigned long)atomic_long_read(&sbi->used_blocks);
 
-		limit = nonbacked < sbi->max_blocks ?
-			sbi->max_blocks - nonbacked : 1;
+		if (nonbacked >= sbi->max_blocks)
+			limit = sbi->reserve_blocks ? sbi->reserve_blocks : 1;
+		else
+			limit = sbi->max_blocks - nonbacked +
+				sbi->reserve_blocks;
 	}
 
 	raw_spin_lock(&backing_sbi->stat_lock);
@@ -572,9 +611,11 @@ static int sagefs_charge_blocks(struct super_block *sb, unsigned long nr)
 		unsigned long backing_used =
 			(unsigned long)percpu_counter_sum_positive(
 				&backing_sbi->used_blocks);
+		unsigned long data_used = backing_used > sbi->reserve_blocks ?
+			backing_used - sbi->reserve_blocks : 0;
 
-		if (backing_used > sbi->max_blocks ||
-		    (unsigned long)used > sbi->max_blocks - backing_used) {
+		if ((unsigned long)used > sbi->max_blocks ||
+		    data_used > sbi->max_blocks - (unsigned long)used) {
 			atomic_long_sub(nr, &sbi->used_blocks);
 			return -ENOSPC;
 		}
@@ -590,13 +631,14 @@ static int sagefs_read_folio(struct file *file, struct folio *folio)
 	struct sagefs_sb_info *sbi = inode->i_sb->s_fs_info;
 
 	if (!folio_test_uptodate(folio)) {
-		if (!folio->private) {
+		if (!folio_test_private(folio)) {
 			if (sagefs_charge_blocks(inode->i_sb, 1)) {
 				generic_error_remove_folio(folio->mapping, folio);
 				folio_unlock(folio);
 				return -ENOSPC;
 			}
 			folio->private = sbi;
+			folio_set_private(folio);
 		}
 
 		folio_zero_range(folio, 0, folio_size(folio));
@@ -621,7 +663,8 @@ static int sagefs_write_begin(const struct kiocb *iocb,
 	if (ret)
 		return ret;
 
-	if (!folio_test_uptodate(*foliop) && !(*foliop)->private) {
+	if (!folio_test_uptodate(*foliop) &&
+	    !folio_test_private(*foliop)) {
 		if (sagefs_charge_blocks(inode->i_sb, 1)) {
 			generic_error_remove_folio(mapping, *foliop);
 			folio_unlock(*foliop);
@@ -629,6 +672,7 @@ static int sagefs_write_begin(const struct kiocb *iocb,
 			return -ENOSPC;
 		}
 		(*foliop)->private = sbi;
+		folio_set_private(*foliop);
 	}
 
 	return 0;
@@ -663,12 +707,17 @@ static int sagefs_write_end(const struct kiocb *iocb,
 
 static void sagefs_free_folio(struct folio *folio)
 {
-	struct sagefs_sb_info *sbi = folio->private;
+	struct sagefs_sb_info *sbi;
 
+	if (!folio_test_private(folio))
+		return;
+
+	sbi = folio->private;
+	folio_clear_private(folio);
+	folio->private = NULL;
 	if (sbi) {
 		atomic_long_dec(&sbi->used_blocks);
 		sagefs_update_backing_limit(sbi);
-		folio->private = NULL;
 	}
 }
 
@@ -693,7 +742,7 @@ static int sagefs_alloc_folio(struct inode *inode, pgoff_t index)
 		return PTR_ERR(folio);
 
 	if (!folio_test_uptodate(folio)) {
-		if (!folio->private) {
+		if (!folio_test_private(folio)) {
 			if (sagefs_charge_blocks(inode->i_sb, 1)) {
 				generic_error_remove_folio(mapping, folio);
 				folio_unlock(folio);
@@ -701,6 +750,7 @@ static int sagefs_alloc_folio(struct inode *inode, pgoff_t index)
 				return -ENOSPC;
 			}
 			folio->private = sbi;
+			folio_set_private(folio);
 		}
 
 		folio_zero_range(folio, 0, folio_size(folio));
@@ -1179,6 +1229,12 @@ static int sagefs_mknod(struct mnt_idmap *idmap, struct inode *dir,
 	if (!inode)
 		return err;
 
+	err = sagefs_init_security(inode, dir, &dentry->d_name);
+	if (err) {
+		iput(inode);
+		return err;
+	}
+
 	d_make_persistent(dentry, inode);
 	inode_set_mtime_to_ts(dir, inode_set_ctime_current(dir));
 	return 0;
@@ -1218,6 +1274,12 @@ static int sagefs_symlink(struct mnt_idmap *idmap, struct inode *dir,
 		return error;
 	}
 
+	error = sagefs_init_security(inode, dir, &dentry->d_name);
+	if (error) {
+		iput(inode);
+		return error;
+	}
+
 	d_make_persistent(dentry, inode);
 	inode_set_mtime_to_ts(dir, inode_set_ctime_current(dir));
 	return 0;
@@ -1232,6 +1294,12 @@ static int sagefs_tmpfile(struct mnt_idmap *idmap, struct inode *dir,
 	inode = sagefs_get_inode(dir->i_sb, dir, mode | S_IFREG, 0, &error);
 	if (!inode)
 		return error;
+
+	error = sagefs_init_security(inode, dir, NULL);
+	if (error) {
+		iput(inode);
+		return error;
+	}
 
 	d_tmpfile(file, inode);
 	return finish_open_simple(file, 0);
@@ -1289,9 +1357,12 @@ static int sagefs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	if (sbi->backing_mnt) {
 		struct shmem_sb_info *backing_sbi =
 			sbi->backing_mnt->mnt_sb->s_fs_info;
+		unsigned long backing_used =
+			(unsigned long)percpu_counter_sum_positive(
+				&backing_sbi->used_blocks);
 
-		used_blocks += (unsigned long)percpu_counter_sum_positive(
-			&backing_sbi->used_blocks);
+		if (backing_used > sbi->reserve_blocks)
+			used_blocks += backing_used - sbi->reserve_blocks;
 	}
 
 	buf->f_type = SAGEFS_MAGIC;
@@ -1342,12 +1413,43 @@ static const struct super_operations sagefs_super_ops = {
 	.show_options	= sagefs_show_options,
 };
 
+static int sagefs_init_reserve(struct sagefs_sb_info *sbi)
+{
+	struct file *reserve;
+	char *buf;
+	loff_t pos = 0;
+	ssize_t written;
+
+	reserve = shmem_file_setup_with_mnt(sbi->backing_mnt, "sagefs-reserve",
+					    PAGE_SIZE, mk_vma_flags());
+	if (IS_ERR(reserve))
+		return PTR_ERR(reserve);
+
+	buf = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!buf) {
+		fput(reserve);
+		return -ENOMEM;
+	}
+
+	written = kernel_write(reserve, buf, PAGE_SIZE, &pos);
+	kfree(buf);
+	if (written != PAGE_SIZE) {
+		fput(reserve);
+		return written < 0 ? written : -EIO;
+	}
+
+	sbi->reserve = reserve;
+	sbi->reserve_blocks = 1;
+	return 0;
+}
+
 static int sagefs_init_backing(struct sagefs_sb_info *sbi)
 {
 	struct file_system_type *type;
 	struct vfsmount *mnt;
 	char opts[192];
 	u64 size;
+	int err;
 
 	if (!IS_ENABLED(CONFIG_SHMEM)) {
 		pr_err("sagefs: CONFIG_SHMEM is required\n");
@@ -1379,6 +1481,13 @@ static int sagefs_init_backing(struct sagefs_sb_info *sbi)
 	}
 
 	sbi->backing_mnt = mnt;
+	err = sagefs_init_reserve(sbi);
+	if (err) {
+		pr_err("sagefs: failed to reserve backing block: %d\n", err);
+		return err;
+	}
+	sagefs_update_backing_limit(sbi);
+
 	return 0;
 }
 
@@ -1527,34 +1636,38 @@ static int sagefs_reconfigure(struct fs_context *fc)
 	if (sbi->backing_mnt)
 		backing_sbi = sbi->backing_mnt->mnt_sb->s_fs_info;
 
+	if (new->seen & (SAGEFS_SEEN_MODE | SAGEFS_SEEN_UID | SAGEFS_SEEN_GID))
+		return invalfc(fc, "cannot change root mode or ownership on remount");
+
 	if ((new->seen & SAGEFS_SEEN_BLOCKS) && new->max_blocks) {
-		if (!sbi->max_blocks)
-			return invalfc(fc, "cannot retroactively limit size");
 		used_blocks = (unsigned long)atomic_long_read(&sbi->used_blocks);
-		if (backing_sbi)
-			used_blocks += (unsigned long)percpu_counter_sum_positive(
-				&backing_sbi->used_blocks);
+		if (backing_sbi) {
+			unsigned long backing_used =
+				(unsigned long)percpu_counter_sum_positive(
+					&backing_sbi->used_blocks);
+
+			if (backing_used > sbi->reserve_blocks)
+				used_blocks += backing_used -
+					sbi->reserve_blocks;
+		}
 		if (used_blocks > new->max_blocks)
 			return invalfc(fc, "size is smaller than current usage");
 	}
 
 	used_inodes = (unsigned long)atomic_long_read(&sbi->used_inodes);
-	if ((new->seen & SAGEFS_SEEN_INODES) && new->max_inodes) {
-		if (!sbi->max_inodes)
-			return invalfc(fc, "cannot retroactively limit inodes");
-		if (used_inodes > new->max_inodes)
-			return invalfc(fc, "inode limit is smaller than current usage");
-	}
+	if ((new->seen & SAGEFS_SEEN_INODES) && new->max_inodes &&
+	    used_inodes > new->max_inodes)
+		return invalfc(fc, "inode limit is smaller than current usage");
 
 	if ((new->seen & SAGEFS_SEEN_NOSWAP) && new->noswap && !sbi->noswap)
 		return invalfc(fc, "cannot enable noswap on remount");
 
-	if ((new->seen & SAGEFS_SEEN_BLOCKS) && new->max_blocks) {
+	if (new->seen & SAGEFS_SEEN_BLOCKS) {
 		sbi->max_blocks = new->max_blocks;
 		sagefs_update_backing_limit(sbi);
 	}
 
-	if ((new->seen & SAGEFS_SEEN_INODES) && new->max_inodes)
+	if (new->seen & SAGEFS_SEEN_INODES)
 		sbi->max_inodes = new->max_inodes;
 
 	return 0;
@@ -1608,9 +1721,15 @@ static void sagefs_kill_sb(struct super_block *sb)
 	struct sagefs_sb_info *sbi = sb->s_fs_info;
 
 	kill_anon_super(sb);
-	if (sbi && sbi->backing_mnt) {
-		kern_unmount(sbi->backing_mnt);
-		sbi->backing_mnt = NULL;
+	if (sbi) {
+		if (sbi->reserve) {
+			fput(sbi->reserve);
+			sbi->reserve = NULL;
+		}
+		if (sbi->backing_mnt) {
+			kern_unmount(sbi->backing_mnt);
+			sbi->backing_mnt = NULL;
+		}
 	}
 	kfree(sbi);
 	sb->s_fs_info = NULL;
