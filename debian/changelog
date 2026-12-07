@@ -1,3 +1,14 @@
+sagefs (0.6.1-5) unstable; urgency=medium
+
+  * Serialize combined size accounting between backing tmpfs allocations and
+    non-backed metadata charges with a per-superblock rw semaphore.
+  * Add a concurrent symlink/data limit regression test and active-LSM
+    reporting to the QEMU test init.
+  * Verify an active AppArmor guest, the final soak, and swap/reclaim runs;
+    update the production-readiness documentation.
+
+ -- Night-Traders-Dev <quegmeister@gmail.com>  Mon, 07 Dec 2026 08:03:13 -0500
+
 sagefs (0.6.1-4) unstable; urgency=medium
 
   * Harden combined size accounting with a backing reserve block and expand

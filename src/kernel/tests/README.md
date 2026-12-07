@@ -26,7 +26,8 @@ operation `fsx` runs, before release.
   `nr_blocks=`/`nr_inodes=`, `noswap`, `show_options` reporting, remount
   size/inode updates with usage checks, finite/unlimited remount transitions,
   rejected root mode/ownership remounts, symlink page accounting against the
-  size limit, combined symlink/data limit enforcement, xattr block
+  size limit, combined symlink/data limit enforcement including 64 iterations
+  of concurrent symlink/data allocation against the same limit, xattr block
   accounting including replacement and unlink, rejected overflow in
   percentage sizes, a maximum decimal size that does not wrap to unlimited,
   hardened `nosuid,nodev,noexec` mount flags, module removal rejection while
@@ -74,7 +75,9 @@ qemu-system-x86_64 -enable-kvm -cpu host -m 512M \
 ```
 
 A successful run ends with `=== all tests done ===`, `=== unmounted ===`,
-`=== rmmod ok ===`, and `reboot: Power down`.
+`=== rmmod ok ===`, and `reboot: Power down`. The init mounts securityfs and
+prints the active LSM list when available; add `lsm=apparmor` to the kernel
+command line to exercise the active-LSM path.
 
 ## fsstress and fsx
 

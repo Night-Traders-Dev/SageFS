@@ -2,6 +2,10 @@
 export PATH=/bin:/sbin
 mount -t proc none /proc
 mount -t sysfs none /sys
+mount -t securityfs none /sys/kernel/security 2>/dev/null
+if [ -r /sys/kernel/security/lsm ]; then
+	echo "=== active LSMs: $(cat /sys/kernel/security/lsm) ==="
+fi
 mount -t devtmpfs none /dev
 insmod /sagefs.ko || { echo "INSMOD FAILED"; poweroff -f; }
 mount -t sagefs -o size=64M,nr_inodes=4096 none /mnt || { echo "MOUNT FAILED"; poweroff -f; }

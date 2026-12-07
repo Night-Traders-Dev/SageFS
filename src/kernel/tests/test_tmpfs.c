@@ -71,6 +71,133 @@ static void child_tmp_workload(void)
 	_exit(0);
 }
 
+static void limit_race_child(int read_fd, int kind, int index)
+{
+	char byte;
+	char path[64];
+	char buf[4096];
+	int err;
+	int fd;
+
+	if (read(read_fd, &byte, 1) != 1)
+		_exit(2);
+
+	if (kind == 0) {
+		snprintf(path, sizeof(path), "/mnt16/sym%d", index);
+		if (symlink("target", path) == 0)
+			_exit(0);
+		_exit(errno == ENOSPC ? 1 : 2);
+	}
+
+	snprintf(path, sizeof(path), "/mnt16/data%d", index);
+	fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+	if (fd < 0)
+		_exit(errno == ENOSPC ? 1 : 2);
+
+	memset(buf, 'x', sizeof(buf));
+	for (off_t off = 0; off < 32768; off += sizeof(buf)) {
+		if (pwrite(fd, buf, sizeof(buf), off) == sizeof(buf))
+			continue;
+		err = errno;
+		close(fd);
+		_exit(err == ENOSPC ? 1 : 2);
+	}
+
+	close(fd);
+	_exit(0);
+}
+
+static void concurrent_limit_test(void)
+{
+	const int max_blocks = 8;
+	const int symlinks = 8;
+	const int writes = 8;
+	const int iterations = 64;
+	const int children = symlinks + writes;
+	int iter;
+
+	check(mkdir("/mnt16", 0755) == 0, "create /mnt16");
+	for (iter = 0; iter < iterations; iter++) {
+		unsigned long pages = 0;
+		unsigned long links = 0;
+		int pipefd[2];
+		int status;
+		int unexpected = 0;
+		int spawned = 0;
+		int i;
+
+		if (mount_sagefs("/mnt16", "size=32768,nr_inodes=64") != 0) {
+			check(0, "mount concurrent limit filesystem");
+			continue;
+		}
+		if (pipe(pipefd) != 0) {
+			check(0, "create concurrent limit pipe");
+			umount("/mnt16");
+			continue;
+		}
+
+		for (i = 0; i < children; i++) {
+			pid_t pid = fork();
+
+			if (pid == 0) {
+				close(pipefd[1]);
+				limit_race_child(pipefd[0], i < symlinks, i);
+			}
+			if (pid < 0) {
+				check(0, "fork concurrent limit child");
+				break;
+			}
+			spawned++;
+		}
+
+		close(pipefd[0]);
+		if (write(pipefd[1], "0123456789abcdef", spawned) != spawned)
+			check(0, "start concurrent limit children");
+		close(pipefd[1]);
+
+		for (i = 0; i < spawned; i++) {
+			if (wait(&status) < 0) {
+				check(0, "wait concurrent limit child");
+				unexpected++;
+			} else if (!WIFEXITED(status) ||
+				   (WEXITSTATUS(status) != 0 &&
+				    WEXITSTATUS(status) != 1)) {
+				unexpected++;
+			}
+		}
+
+		for (i = 0; i < writes; i++) {
+			char path[64];
+			struct stat st;
+			int fd;
+
+			snprintf(path, sizeof(path), "/mnt16/data%d", i);
+			fd = open(path, O_RDONLY);
+			if (fd < 0)
+				continue;
+			if (fstat(fd, &st) == 0)
+				pages += st.st_size / 4096;
+			close(fd);
+		}
+		for (i = 0; i < symlinks; i++) {
+			char path[64];
+			struct stat st;
+
+			snprintf(path, sizeof(path), "/mnt16/sym%d", i);
+			if (lstat(path, &st) == 0)
+				links++;
+		}
+
+		check(unexpected == 0, "concurrent limit children exited cleanly");
+		check(pages + links <= max_blocks,
+		      "concurrent metadata/data allocation stays within size");
+		check(pages + links > 0,
+		      "concurrent limit allows at least one block");
+		check(umount("/mnt16") == 0, "unmount concurrent limit filesystem");
+	}
+	check(rmdir("/mnt16") == 0, "remove /mnt16");
+}
+
 static void child_permission_checks(void)
 {
 	int fd;
@@ -383,6 +510,8 @@ int main(void)
 	      "full-usage blocks are freed");
 	check(umount("/mnt15") == 0, "unmount /mnt15");
 	check(rmdir("/mnt15") == 0, "remove /mnt15");
+
+	concurrent_limit_test();
 
 	check(mkdir("/mnt12", 0755) == 0, "create /mnt12");
 	check(mkdir("/mnt13", 0755) == 0, "create /mnt13");

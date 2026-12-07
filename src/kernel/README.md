@@ -90,17 +90,21 @@ Kernel VFS regression tests live in `tests/`; build them with
   chmod mask updates. ACL storage is also charged against `size=` and freed
   when replaced or evicted.
 - New inodes call `security_inode_init_security()` and persist the returned
-  `security.*` xattrs for `mknod`, `symlink`, and `O_TMPFILE`. The guest test
-  suite runs without an active LSM, so SELinux/AppArmor label initialization
-  is compile-tested but not yet exercised end to end.
+  `security.*` xattrs for `mknod`, `symlink`, and `O_TMPFILE`. A guest booted
+  with `lsm=apparmor` reported `capability,apparmor` in
+  `/sys/kernel/security/lsm` and passed the ACL, VFS, and VFS2 tests; SELinux
+  label initialization remains untested.
 - `fallocate` supports allocation, `PUNCH_HOLE`, `ZERO_RANGE`, and
   `KEEP_SIZE`; zero-length ranges are rejected with `-EINVAL`, and
   `UNSHARE_RANGE` is a no-op. `COLLAPSE_RANGE`, `INSERT_RANGE`, and
   `WRITE_ZEROES` are unsupported.
-- QEMU/KVM validation with a 256 MiB guest and 512 MiB swap:
-  - A 160 MiB file survived memory pressure while `Shmem` dropped from about
-    166 MiB to under 6 MiB; checksums were unchanged under pressure and after
-    `swapoff`.
+- QEMU/KVM validation with 256 MiB and 512 MiB guests and 512 MiB swap:
+  - In the 256 MiB guest, a 160 MiB file survived memory pressure while
+    `Shmem` dropped from about 166 MiB to under 6 MiB; checksums were unchanged
+    under pressure and after the attempted `swapoff`, but `swapoff` itself was
+    OOM-killed at that memory size.
+  - In the 512 MiB guest, `swapoff` completed cleanly and checksums matched;
+    that less-tight run did not force `Shmem` reclaim.
   - `size=8M` stopped writes at 8 MiB, and `nr_inodes=8` stopped the eighth
     file after the root inode.
   - `test_tmpfs` passed default `1777` sticky-root permission checks as a
@@ -108,7 +112,9 @@ Kernel VFS regression tests live in `tests/`; build them with
     `nr_inodes=`, `size=0` unlimited, percentage sizes, `noswap`,
     `show_options` reporting, remount size/inode updates including rejection
     below current usage, symlink page accounting against `size=`, combined
-    symlink/data limit enforcement, xattr replacement/unlink accounting, a
+    symlink/data limit enforcement including 64 iterations of concurrent
+    symlink/data allocation racing against the same limit, xattr
+    replacement/unlink accounting, a
     maximum decimal `size=` that does not wrap to unlimited, hardened
     `nosuid,nodev,noexec` enforcement,
     and a real `/tmp` mount exercised as a non-root user with
@@ -130,6 +136,8 @@ Kernel VFS regression tests live in `tests/`; build them with
   - xfstests `fsstress` ran for 180 seconds with 4 processes against a 64 MiB
     SageFS mount (filling it and forcing cleanup) and `fsx` completed 5000
     operations; both passed, including concurrent metadata/data churn.
+  - A guest booted with `lsm=apparmor` reported `capability,apparmor` and
+    passed the ACL, VFS, and VFS2 suites with SageFS mounted.
   - A disposable systemd VM booted with the module and unit installed and
     mounted SageFS at `/tmp`; after disabling the module and rebooting, the same
     unit fell back to tmpfs and the VM booted normally.
@@ -141,19 +149,20 @@ Kernel VFS regression tests live in `tests/`; build them with
   initialization. It is still not a production `/tmp` replacement: ACLs and
   xattrs are in-memory only, remount cannot change root mode/ownership,
   block-device support (`get_tree_bdev`), on-disk superblock/inode parsing,
-  and on-disk fsck are not implemented, and the combined limit has a narrow
-  concurrent-allocation race because backing tmpfs charges are not serialized
-  with non-backed metadata charges. The in-memory driver is useful for VFS
-  testing and isolated tmpfs experiments; the on-disk SageFS implementation
-  remains the authoritative filesystem format.
+  and on-disk fsck are not implemented. Backing-tmpfs allocations and
+  non-backed metadata charges are serialized by a per-superblock rw semaphore,
+  and a concurrent symlink/data limit regression test covers the combined
+  `size=` path. The in-memory driver is useful for VFS testing and isolated
+  tmpfs experiments; the on-disk SageFS implementation remains the
+  authoritative filesystem format.
 
 ## Production Readiness
 
 SageFS is not yet a drop-in production `/tmp` replacement. The nodev driver
 has passed the standalone VFS suite, a 180-second stress soak, 180 seconds of
-`fsstress`, 5000 `fsx` operations, and memory-pressure/swap checks, but it has
-not had a full `xfstests` qualification or an active-LSM run. Before using it
-on a host:
+`fsstress`, 5000 `fsx` operations, memory-pressure/swap checks, and an active
+AppArmor boot, but it has not had a full `xfstests` qualification or SELinux
+policy testing. Before using it on a host:
 
 - Set explicit `size=` and `nr_inodes=` limits; never use `size=0`.
 - Mount with `nosuid,nodev,noexec` and keep the default `mode=1777`.
@@ -167,6 +176,7 @@ on a host:
   crash recovery. Reboots and module unloads lose data.
 - Pin the module to the exact kernel build and monitor `dmesg` for `ENOSPC`,
   allocation failures, or warnings.
-- Do not rely on the combined `size=` limit being exact under concurrent
-  regular-file writes and non-backed metadata charges until the backing-tmpfs
-  accounting race is closed.
+- The combined `size=` path serializes backing-tmpfs allocations against
+  non-backed metadata charges and has a concurrent limit regression test, but
+  still validate the exact behavior on the target kernel. `ENOSPC` and
+  `SIGBUS`-style failures near the limit remain expected.
