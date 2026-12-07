@@ -24,7 +24,8 @@ operation `fsx` runs, before release.
 - `test_tmpfs`: default 1777 sticky root, sticky-bit deletion rules,
   `mode=`/`uid=`/`gid=`, `size=` (including percentages and `0`),
   `nr_blocks=`/`nr_inodes=`, `noswap`, `show_options` reporting, remount
-  size/inode updates with usage checks, finite/unlimited remount transitions,
+  size/inode updates with block/inode usage checks, finite/unlimited remount
+  transitions,
   rejected root mode/ownership remounts, symlink page accounting against the
   size limit, combined symlink/data limit enforcement including 64 iterations
   of concurrent symlink/data allocation against the same limit, xattr block

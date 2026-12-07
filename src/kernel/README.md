@@ -111,7 +111,8 @@ Kernel VFS regression tests live in `tests/`; build them with
     non-root user, custom `mode=`/`uid=`/`gid=`, `size=`/`nr_blocks=`/
     `nr_inodes=`, `size=0` unlimited, percentage sizes, `noswap`,
     `show_options` reporting, remount size/inode updates including rejection
-    below current usage, symlink page accounting against `size=`, combined
+    below current block or inode usage, symlink page accounting against
+    `size=`, combined
     symlink/data limit enforcement including 64 iterations of concurrent
     symlink/data allocation racing against the same limit, xattr
     replacement/unlink accounting, a
@@ -149,12 +150,12 @@ Kernel VFS regression tests live in `tests/`; build them with
   initialization. It is still not a production `/tmp` replacement: ACLs and
   xattrs are in-memory only, remount cannot change root mode/ownership,
   block-device support (`get_tree_bdev`), on-disk superblock/inode parsing,
-  and on-disk fsck are not implemented. Backing-tmpfs allocations and
-  non-backed metadata charges are serialized by a per-superblock rw semaphore,
-  and a concurrent symlink/data limit regression test covers the combined
-  `size=` path. The in-memory driver is useful for VFS testing and isolated
-  tmpfs experiments; the on-disk SageFS implementation remains the
-  authoritative filesystem format.
+  and on-disk fsck are not implemented. Backing-tmpfs allocations,
+  non-backed metadata charges, and inode charges are serialized by a
+  per-superblock rw semaphore, and a concurrent symlink/data limit regression
+  test covers the combined `size=` path. The in-memory driver is useful for
+  VFS testing and isolated tmpfs experiments; the on-disk SageFS implementation
+  remains the authoritative filesystem format.
 
 ## Production Readiness
 
@@ -177,6 +178,7 @@ policy testing. Before using it on a host:
 - Pin the module to the exact kernel build and monitor `dmesg` for `ENOSPC`,
   allocation failures, or warnings.
 - The combined `size=` path serializes backing-tmpfs allocations against
-  non-backed metadata charges and has a concurrent limit regression test, but
-  still validate the exact behavior on the target kernel. `ENOSPC` and
-  `SIGBUS`-style failures near the limit remain expected.
+  non-backed metadata charges, inode-limit changes serialize with inode
+  allocation, and a concurrent limit regression test covers the combined
+  `size=` path, but still validate the exact behavior on the target kernel.
+  `ENOSPC` and `SIGBUS`-style failures near the limit remain expected.

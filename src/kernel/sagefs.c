@@ -1129,15 +1129,18 @@ static int sagefs_charge_inode(struct super_block *sb)
 	struct sagefs_sb_info *sbi = sb->s_fs_info;
 	long used;
 
+	down_read(&sbi->account_lock);
 	if (sbi->max_inodes) {
 		used = atomic_long_add_return(1, &sbi->used_inodes);
 		if ((unsigned long)used > sbi->max_inodes) {
 			atomic_long_sub(1, &sbi->used_inodes);
+			up_read(&sbi->account_lock);
 			return -ENOSPC;
 		}
 	} else {
 		atomic_long_inc(&sbi->used_inodes);
 	}
+	up_read(&sbi->account_lock);
 
 	return 0;
 }
@@ -1146,8 +1149,12 @@ static void sagefs_uncharge_inode(struct super_block *sb)
 {
 	struct sagefs_sb_info *sbi = sb->s_fs_info;
 
-	if (sbi)
-		atomic_long_dec(&sbi->used_inodes);
+	if (!sbi)
+		return;
+
+	down_read(&sbi->account_lock);
+	atomic_long_dec(&sbi->used_inodes);
+	up_read(&sbi->account_lock);
 }
 
 static struct inode *sagefs_get_inode(struct super_block *sb,

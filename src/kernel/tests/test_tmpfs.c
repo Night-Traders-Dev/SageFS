@@ -336,6 +336,11 @@ int main(void)
 	check(statfs("/mnt6", &sfs) == 0 && sfs.f_blocks == 512,
 	      "failed remount leaves limits unchanged");
 	errno = 0;
+	check(mount(NULL, "/mnt6", NULL, MS_REMOUNT, "nr_inodes=1") != 0 &&
+	      errno == EINVAL, "reject remount below current inode usage");
+	check(statfs("/mnt6", &sfs) == 0 && sfs.f_files == 64,
+	      "failed inode remount leaves limits unchanged");
+	errno = 0;
 	check(mount(NULL, "/mnt6", NULL, MS_REMOUNT, "noswap") != 0 &&
 	      errno == EINVAL, "reject enabling noswap on remount");
 	check(mount(NULL, "/mnt6", NULL, MS_REMOUNT, "size=0") == 0,
